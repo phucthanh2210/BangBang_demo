@@ -432,6 +432,8 @@ function websocket(req, socket, head) {
   socket.on("data", consume);
   socket.on("error", () => {});
   socket.on("close", () => {});
+  // The client FrameStream expects a two-byte zero greeting before protocol frames.
+  sendWsFrame(socket, 2, Buffer.from([0, 0]));
   if (head.length) consume(head);
 }
 
