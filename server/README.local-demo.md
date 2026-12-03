@@ -1,6 +1,6 @@
 # Local demo server
 
-This is a loopback-only mock backend for previewing the decompiled client. It serves files from `server/public`, supports local registration and password-checked login, and implements the minimum gate, one-character, and world-enter handshake.
+This is a loopback-only mock backend for previewing the decompiled client. It serves files from `server/public`, supports local registration and password-checked login, and persists per-account lobby, quest, PVE, event, inventory, and currency data.
 
 ## Run
 
@@ -13,10 +13,10 @@ node server.js
 
 Keep this terminal open. In the already-open Godot client, click **CHƯA CÓ TÀI KHOẢN? ĐĂNG KÝ NGAY**. Register with a 4–20 character username (`a-z`, `0-9`, `_`), a password of 6–64 characters, repeat the password, and enter the CAPTCHA shown in the image (`1234`). Registration automatically logs in. Later, use the same username and password with **ĐĂNG NHẬP & VÀO GAME**. Passwords are stored as salted scrypt hashes; they are never stored in plain text or logged. Auth tokens and sessions exist only in memory until the server stops.
 
-Demo account and character state is saved in `server/data/profiles.json`. It stores each username, salted password hash, character name/sex/level/experience, and demo world-entry counters. The file is local and ignored by Git. Use the same username/password after restarting the server to load the same demo profile.
+Demo account and character state is saved in `server/data/profiles.json`. The file stores salted password hashes (never plaintext), character state, tank roster, helper inventory, quests, PVE city progress/records, sign-in event state, currencies, and rewards. It is local and ignored by Git. Use the same username/password after restarting the server to load the same demo profile. The `demo1` account receives the client catalog tank roster at level 6 and the highest-level helper template on its next world entry.
 
 ## Scope
 
-This mock is for local UI and protocol-flow inspection. Its CAPTCHA is fixed to `1234` and is only a convenience for this local demo; registration is not secure enough for public hosting. It does not implement the full lobby data feeds, rooms, combat simulation, matchmaking, or the original game balance. Do not bind it to a public interface, expose port 8080 to the internet, or reuse a real password.
+This mock is for local UI and protocol-flow inspection. Quest catalog entries load from the client data, online time advances the daily online quest, and the PVE city catalog is unlocked; the PVE sweep request simulates a clear and saves its demo reward. Sign-in and milestone rewards and the world-boss display are also simulated. These are local approximations, not original server rules. Actual multiplayer rooms, real-time combat, matchmaking, boss combat, many event-specific claim flows, and original reward balance are not implemented. Its CAPTCHA is fixed to `1234` and is only a convenience for this local demo; registration is not secure enough for public hosting. Do not bind it to a public interface, expose port 8080 to the internet, or reuse a real password.
 
 The protocol schema is loaded from the neighboring decompiled client at startup, so run the server from this checkout with `client_godot` present.

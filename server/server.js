@@ -30,6 +30,12 @@ function loadGdDictionary(file, constantName) {
 const schema = loadGdDictionary(path.join(PROJECT_ROOT, "net/protocol/protocol_schema.gd"), "CLASSES");
 const garageData = JSON.parse(fs.readFileSync(path.join(PUBLIC_ROOT, "godot/a/l/garage.json"), "utf8"));
 const helperData = JSON.parse(fs.readFileSync(path.join(PUBLIC_ROOT, "godot/a/l/helper.json"), "utf8"));
+const questData = JSON.parse(fs.readFileSync(path.join(PUBLIC_ROOT, "godot/a/l/quest.json"), "utf8"));
+const pveAtlas = fs.readFileSync(path.join(PROJECT_ROOT, "ui/pve_hall_atlas.gd"), "utf8");
+const pveCitiesMatch = pveAtlas.match(/^const CITIES\s*=\s*(\{.*\})\s*$/m);
+if (!pveCitiesMatch) throw new Error("Cannot read PVE city catalog from pve_hall_atlas.gd");
+const pveCities = JSON.parse(pveCitiesMatch[1].replace(/,\s*([}\]])/g, "$1"));
+const questCatalog = Object.entries(questData.quests || {}).filter(([, row]) => Array.isArray(row) && Number(row[15]) === 1);
 const DEMO_HELPER_ID = Object.entries(helperData.tpl || {})
   .filter(([, row]) => Array.isArray(row) && Number.isInteger(Number(row[2])))
   .sort((a, b) => Number(b[1][2]) - Number(a[1][2]))[0];
@@ -249,10 +255,116 @@ function tankPacket(tank) {
 
 function itemPacket(item) {
   return {
-    m_itemUuid: item.uuid, m_templateId: item.templateId, m_count: 1, m_level: item.level,
+    m_itemUuid: item.uuid, m_templateId: item.templateId, m_count: Number(item.count || 1), m_level: item.level,
     m_upLevel: item.upLevel, m_exp: item.exp, m_rank: item.rank, m_upCost: item.upCost,
     m_rankCost: item.rankCost, m_slotNo: item.slot,
   };
+}
+
+function ensureGameData(profile) {
+  let changed = false;
+  const game = profile.game && typeof profile.game === "object" ? profile.game : {};
+  if (!profile.game) { profile.game = game; changed = true; }
+  if (!game.quests || typeof game.quests !== "object") {
+    const now = Math.floor(Date.now() / 1000);
+    game.quests = Object.fromEntries(questCatalog.map(([id]) => [id, { state: 1, count: 0, acceptTime: now, beginTime: now, endTime: 0, changeTime: now }]));
+    changed = true;
+  }
+  if (!game.pveCities || typeof game.pveCities !== "object") {
+    game.pveCities = Object.fromEntries(Object.keys(pveCities).map(id => [id, { value: 255, evalEasy: 1, evalDiff: 1, diffPass: 1, resetTime: 0 }]));
+    changed = true;
+  }
+  if (!game.currency || typeof game.currency !== "object") {
+    game.currency = { cash: 0, golden: 0, silver: 100000, honor: 0, crystal: 0, presentPoint: 0 };
+    changed = true;
+  }
+  if (!Array.isArray(game.inventory)) { game.inventory = []; changed = true; }
+  if (!game.events || typeof game.events !== "object") {
+    const now = Math.floor(Date.now() / 1000);
+    game.events = { signIn: { year: new Date().getFullYear(), month: new Date().getMonth() + 1, day: new Date().getDate(), count: 0, stage: 0, days: [], claimed: false }, boss: { hp: 1000000, maxHp: 1000000, harm: 0, rank: 0, enterCd: 0, startedAt: now } };
+    changed = true;
+  }
+  const today = new Date();
+  if (!game.events.signIn || typeof game.events.signIn !== "object") {
+    game.events.signIn = { year: today.getFullYear(), month: today.getMonth() + 1, day: today.getDate(), count: 0, stage: 0, days: [], claimed: false };
+    changed = true;
+  }
+  if (!game.events.boss || typeof game.events.boss !== "object") {
+    game.events.boss = { hp: 1000000, maxHp: 1000000, harm: 0, rank: 0, enterCd: 0, startedAt: Math.floor(Date.now() / 1000) };
+    changed = true;
+  }
+  if (!Array.isArray(game.events.signIn.days) || game.events.signIn.year !== today.getFullYear() || game.events.signIn.month !== today.getMonth() + 1 || game.events.signIn.day !== today.getDate()) {
+    const sign = game.events.signIn;
+    const monthChanged = sign.year !== today.getFullYear() || sign.month !== today.getMonth() + 1;
+    if (!Array.isArray(sign.days)) sign.days = [];
+    if (monthChanged) { sign.days = []; sign.count = 0; sign.stage = 0; }
+    Object.assign(sign, { year: today.getFullYear(), month: today.getMonth() + 1, day: today.getDate(), claimed: false });
+    changed = true;
+  }
+  if (!Number.isInteger(game.onlineSince)) { game.onlineSince = Math.floor(Date.now() / 1000); changed = true; }
+  return changed;
+}
+
+function questPacket(id, info) {
+  return { m_nId: Number(id), m_nState: Number(info.state || 0), m_nCheckCount: Number(info.count || 0),
+    m_nAcceptTime: Number(info.acceptTime || 0), m_nBeginTime: Number(info.beginTime || 0),
+    m_nEndTime: Number(info.endTime || 0), m_nChangeTime: Number(info.changeTime || 0) };
+}
+
+function sendQuestList(send, profile) {
+  send("QuestMessage.NotifyQuestList", { m_questVec: Object.entries(profile.game.quests).map(([id, info]) => questPacket(id, info)), m_type: 1 });
+}
+
+function sendRawPacket(socket, id, body) {
+  const frame = Buffer.alloc(8 + body.length);
+  frame.writeUInt16LE(frame.length, 0); frame.writeUInt16LE(id, 2); frame.writeUInt32LE(0, 4); body.copy(frame, 8);
+  sendWsFrame(socket, 2, frame);
+}
+
+function sendRawU32(socket, id, values) {
+  const body = Buffer.alloc(values.length * 4);
+  values.forEach((value, index) => body.writeUInt32LE(Number(value) >>> 0, index * 4));
+  sendRawPacket(socket, id, body);
+}
+
+function sendSignIn(socket, profile) {
+  const info = profile.game.events.signIn;
+  const flags = (info.days || []).reduce((bits, day) => bits | (1 << (Number(day) - 1)), 0);
+  sendRawU32(socket, 1400, [flags, 0, info.year, info.month, info.day, info.count, info.stage]);
+}
+
+function sendCurrency(send, profile) {
+  const c = profile.game.currency;
+  send("CurrencyMessage.CharCurrencyAction", { m_flow: 1, m_reason: 0, m_currency: {
+    m_iCash: c.cash, m_iGolden: c.golden, m_iSilver: c.silver, m_iHonor: c.honor, m_icrystal: c.crystal, m_iPresentPoint: c.presentPoint,
+  } });
+}
+
+function updateOnlineQuest(send, profileKey, profile) {
+  const info = profile.game.quests["1001"];
+  if (!info || Number(info.state) === 4) return;
+  const now = Math.floor(Date.now() / 1000);
+  const count = Math.min(20, Math.floor(Math.max(0, now - profile.game.onlineSince) / 60));
+  if (count === Number(info.count || 0) && (count < 20 || Number(info.state) === 3)) return;
+  info.count = count; info.state = count >= 20 ? 3 : 1; info.changeTime = now;
+  saveProfile(profileKey, profile);
+  send("QuestMessage.NotifyQuestInfo", { m_questInfo: questPacket(1001, info) });
+}
+
+function advanceQuestProgress(profile, checkType, amount) {
+  let changed = false;
+  const now = Math.floor(Date.now() / 1000);
+  for (const [id, row] of questCatalog) {
+    if (Number(row[12]) !== checkType) continue;
+    const info = profile.game.quests[id];
+    if (!info || Number(info.state) === 4) continue;
+    const count = Math.min(Number(row[4] || 0), Number(info.count || 0) + amount);
+    const state = count >= Number(row[4] || 0) ? 3 : 1;
+    if (count !== Number(info.count || 0) || state !== Number(info.state || 0)) {
+      info.count = count; info.state = state; info.changeTime = now; changed = true;
+    }
+  }
+  return changed;
 }
 
 function tokenFor(profileKey) {
@@ -438,34 +550,188 @@ function websocket(req, socket, head) {
       case "WorldMessage.WorldEnterMessage": {
         const profile = profiles.get(profileKey);
         if (profile) {
+          ensureGameData(profile);
           const loadoutChanged = ensureDemoLoadout(profile);
           profile.progress.worldEntries = Number(profile.progress?.worldEntries || 0) + 1;
           profile.progress.lastWorldAt = new Date().toISOString();
           saveProfile(profileKey, profile);
+          send("WorldMessage.WorldEnterConfirm", { m_account_oid: account, m_game_token: sessionKey });
           if (loadoutChanged || profile.tanks?.length) {
             send("TankMessage.NotifyTankList", { m_tankVec: (profile.tanks || []).map(tankPacket), m_notifyType: 1, m_contType: 0 });
           }
+          const basic = defaultClass("sixcube.protocol.BulkDataType.CHAR_BASIC");
+          basic.account_oid = account; basic.sexes = profile.character.sex; basic.level = profile.character.level;
+          basic.exp = profile.character.exp; basic.thew = 100; basic.name = profile.character.name; basic.charUuid = profile.character.uuid;
+          send("CharMessage.NotifyCharData", { m_charData: basic, m_currency: {
+            m_iCash: profile.game.currency.cash, m_iGolden: profile.game.currency.golden, m_iSilver: profile.game.currency.silver,
+            m_iHonor: profile.game.currency.honor, m_icrystal: profile.game.currency.crystal, m_iPresentPoint: profile.game.currency.presentPoint,
+          }, m_queryUrl: "", m_technoVec: [] });
+          sendQuestList(send, profile);
+          send("ActivityMessage.NotifyActInfoList", { m_actList: [{ m_nActId: 8, m_nStartTime: profile.game.events.boss.startedAt, m_nDurationTime: 86400, m_state: 1 }] });
+          sendSignIn(socket, profile);
+          send("ItemMessage.NotifyItemList", { m_contType: 0, m_itemVec: [], m_notifyType: 1 });
+          send("ItemMessage.NotifyItemList", { m_contType: 2, m_itemVec: profile.game.inventory.map(itemPacket), m_notifyType: 1 });
+          send("ItemMessage.NotifyItemList", { m_contType: 3, m_itemVec: [], m_notifyType: 1 });
+          send("ItemMessage.NotifyItemList", { m_contType: 5, m_itemVec: (profile.items || []).filter(item => Number(item.container) === 5).map(itemPacket), m_notifyType: 1 });
+          return;
         }
         send("WorldMessage.WorldEnterConfirm", { m_account_oid: account, m_game_token: sessionKey });
+        break;
+      }
+      case "QuestMessage.RequestOpenUI": {
+        const profile = profiles.get(profileKey);
+        if (profile) { ensureGameData(profile); sendQuestList(send, profile); }
+        break;
+      }
+      case "QuestMessage.RequestCompleteQuest": {
+        const profile = profiles.get(profileKey);
+        if (!profile) break;
+        ensureGameData(profile);
+        const id = Number(packet.fields.m_nQuestId);
+        const info = profile.game.quests[String(id)];
+        const row = questData.quests[String(id)];
+        if (!info || !row || Number(info.state) !== 3) {
+          send("QuestMessage.NotifyCompleteQuestFail", { m_questId: id }); break;
+        }
+        info.state = 4; info.changeTime = Math.floor(Date.now() / 1000);
+        profile.character.exp = Number(profile.character.exp || 0) + Number(row[6] || 0);
+        profile.game.currency.silver += Number(row[7] || 0);
+        profile.game.currency.golden += Number(row[8] || 0);
+        profile.game.currency.presentPoint += Number(row[9] || 0);
+        for (const [templateId, count] of (Array.isArray(row[10]) ? row[10] : [])) {
+          if (Number(templateId) > 0 && Number(count) > 0) profile.game.inventory.push({
+            uuid: `quest-${id}-${templateId}-${profile.game.inventory.length + 1}`, templateId: Number(templateId), count: Number(count),
+            container: 2, slot: profile.game.inventory.length,
+          });
+        }
+        saveProfile(profileKey, profile);
+        send("QuestMessage.NotifyCompleteQuest", { m_questId: id });
+        send("QuestMessage.NotifyQuestInfo", { m_questInfo: questPacket(id, info) });
+        if (Number(row[6] || 0) > 0) send("CharMessage.NotifyCharExp", { m_nExp: profile.character.exp, m_iAddExp: Number(row[6]), m_type: 0 });
+        sendCurrency(send, profile);
+        send("ItemMessage.NotifyItemList", { m_contType: 2, m_itemVec: profile.game.inventory.map(itemPacket), m_notifyType: 1 });
+        break;
+      }
+      case "ChapterMessage.RequestSoloPveInfoMessage": {
+        const profile = profiles.get(profileKey);
+        if (!profile) break;
+        ensureGameData(profile);
+        const infoVec = Object.entries(pveCities).map(([id]) => {
+          const info = profile.game.pveCities[id] || { value: 255, evalEasy: 1, evalDiff: 1, diffPass: 1, resetTime: 0 };
+          return { m_cityId: Number(id), m_value: info.value, m_bEvalEasy: info.evalEasy, m_bEvalDiff: info.evalDiff, m_nDiffPass: info.diffPass, m_nResetTime: info.resetTime };
+        });
+        send("ChapterMessage.NotifyCityInfoInit", { m_infoVec: infoVec });
+        break;
+      }
+      case "ChapterMessage.RequestSweepSoloMap": {
+        const profile = profiles.get(profileKey);
+        if (!profile) break;
+        ensureGameData(profile);
+        const mapId = Number(packet.fields.m_nCityId || 0);
+        const count = Math.max(1, Math.min(10, Number(packet.fields.m_nCount || 1)));
+        const cityId = Number(Object.entries(pveCities).find(([, city]) => Number(city[1]) === mapId || Number(city[2]) === mapId)?.[0] || 0);
+        if (!cityId) break;
+        const body = Buffer.alloc(2 + count * 26); body.writeUInt16LE(count, 0);
+        for (let i = 0; i < count; i++) {
+          const at = 2 + i * 26;
+          body.writeUInt16LE(0, at + 16); // reward item vectors
+          body.writeUInt16LE(0, at + 18); // tank experience vectors
+          body.writeInt32LE(100, at + 20); // demo EXP
+          body.writeUInt16LE(1, at + 24); // stamina consumed
+        }
+        const city = profile.game.pveCities[String(cityId)] ||= { value: 255, evalEasy: 1, evalDiff: 1, diffPass: 1, resetTime: 0 };
+        city.value = Number(city.value || 0) | 255; city.evalEasy = 1; city.evalDiff = 1; city.diffPass = 1;
+        profile.character.exp = Number(profile.character.exp || 0) + 100 * count;
+        const questProgressChanged = advanceQuestProgress(profile, 74, count);
+        profile.game.pveRecords ||= {};
+        profile.game.pveRecords[String(mapId)] = { pass: Math.floor(Date.now() / 1000), use: count };
+        saveProfile(profileKey, profile);
+        sendRawPacket(socket, 1305, body);
+        send("ChapterMessage.UpdateCityInfo", { m_infoVec: [{ m_cityId: cityId, m_value: city.value, m_bEvalEasy: city.evalEasy, m_bEvalDiff: city.evalDiff, m_nDiffPass: city.diffPass, m_nResetTime: city.resetTime }] });
+        send("CharMessage.NotifyCharExp", { m_nExp: profile.character.exp, m_iAddExp: 100 * count, m_type: 0 });
+        if (questProgressChanged) sendQuestList(send, profile);
+        break;
+      }
+      case "CharMessage.RequestPveRecord": {
+        const profile = profiles.get(profileKey);
+        const mapId = Number(packet.fields.m_nMapId || 0);
+        const record = profile?.game?.pveRecords?.[String(mapId)] || {};
+        const body = Buffer.alloc(14); body.writeUInt32LE(mapId, 0);
+        body.writeUInt32LE(Number(record.pass || 0), 4); body.writeUInt32LE(Number(record.use || 0), 8);
+        sendRawPacket(socket, 1516, body);
+        break;
+      }
+      case "ActivityMessage.OpenBossActUI": {
+        const profile = profiles.get(profileKey);
+        if (!profile) break;
+        ensureGameData(profile);
+        const boss = profile.game.events.boss;
+        send("ActivityMessage.ActivityNotifyBossData", { m_nActId: 8, m_iBossHp: boss.hp, m_iBossMaxHp: boss.maxHp, m_iHarm: boss.harm, m_nRank: boss.rank, m_nEnterCD: boss.enterCd, m_rankVec: [] });
+        break;
+      }
+      case "ActivityMessage.ActivityEnterBoss": {
+        const profile = profiles.get(profileKey);
+        if (profile) { ensureGameData(profile); send("ActivityMessage.ActivityNotifyBossData", { m_nActId: 8, m_iBossHp: profile.game.events.boss.hp, m_iBossMaxHp: profile.game.events.boss.maxHp, m_iHarm: profile.game.events.boss.harm, m_nRank: profile.game.events.boss.rank, m_nEnterCD: 0, m_rankVec: [] }); }
+        break;
+      }
+      case "CharMessage.RequestSignIn": {
+        const profile = profiles.get(profileKey);
+        if (!profile) break;
+        ensureGameData(profile);
+        if (!profile.game.events.signIn.claimed) {
+          const sign = profile.game.events.signIn;
+          sign.claimed = true;
+          if (!sign.days.includes(sign.day)) sign.days.push(sign.day);
+          sign.count = sign.days.length;
+          profile.game.currency.silver += 5000;
+          saveProfile(profileKey, profile);
+        }
+        sendSignIn(socket, profile);
+        sendCurrency(send, profile);
+        break;
+      }
+      case "CharMessage.RequestSignInStageAward": {
+        const profile = profiles.get(profileKey);
+        if (!profile) break;
+        ensureGameData(profile);
+        const mark = Number(packet.fields.m_nDays || 0);
+        if ([5, 12, 21].includes(mark) && profile.game.events.signIn.count >= mark && profile.game.events.signIn.stage < mark) {
+          profile.game.events.signIn.stage = mark;
+          profile.game.currency.silver += mark * 2000;
+          saveProfile(profileKey, profile);
+          sendCurrency(send, profile);
+        }
+        sendSignIn(socket, profile);
+        break;
+      }
+      case "CharMessage.RequestGetVipDoubleAward": {
+        const profile = profiles.get(profileKey);
+        if (profile) { ensureGameData(profile); sendSignIn(socket, profile); }
         break;
       }
       case "ItemMessage.RequestContainerItemMessage": {
         const profile = profiles.get(profileKey);
         const container = Number(packet.fields.m_contType || 0);
-        if (profile && container === 5) {
+        if (profile) {
+          ensureGameData(profile);
           const changed = ensureDemoLoadout(profile);
           if (changed) saveProfile(profileKey, profile);
+          const items = container === 5 ? (profile.items || []).filter(item => Number(item.container) === 5).map(itemPacket)
+            : container === 2 ? profile.game.inventory.map(itemPacket) : [];
           send("ItemMessage.NotifyItemList", {
-            m_contType: 5,
-            m_itemVec: (profile.items || []).filter(item => Number(item.container) === 5).map(itemPacket),
+            m_contType: container,
+            m_itemVec: items,
             m_notifyType: 1,
           });
         }
         break;
       }
-      case "SystemMessage.RequestPing":
+      case "SystemMessage.RequestPing": {
+        const profile = profiles.get(profileKey);
+        if (profile) { ensureGameData(profile); updateOnlineQuest(send, profileKey, profile); }
         send("SystemMessage.NotifyPingGateSvr", { m_recvTime: { lowpart: Date.now() >>> 0, hipart: Math.floor(Date.now() / 0x100000000) }, m_time: Math.floor(Date.now() / 1000) >>> 0 });
         break;
+      }
       default:
         // Other requests are intentionally ignored in this first lobby-only mock.
         break;
