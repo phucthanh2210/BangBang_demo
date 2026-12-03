@@ -1600,7 +1600,7 @@ func _draw_halo(rec: Dictionary) -> void :
 		var cell: Vector2 = list + Vector2((i - _halo_first) * float(Halo.CELL[0]), 0)
 		_fblit("gar_halo_booth", cell + _v(n["booth"]))
 
-		var shown: int = TankPortrait.halo_item(known, 0, level) if master else (item if known.has(str(item)) else 0)
+		var shown: int = TankPortrait.halo_item(known, 0, level) if master else (item if TankPortrait.supports_halo(known, item) else 0)
 		var box: Array = n["avatar"]
 		_draw_pod(rec, ext, shown, cell + Vector2(float(box[0]) + float(box[2]) / 2.0, float(box[1]) + float(box[3]) / 2.0))
 		var title: Array = t["lblHaloName"]

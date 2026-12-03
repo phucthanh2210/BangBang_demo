@@ -29,7 +29,9 @@ function loadGdDictionary(file, constantName) {
   return JSON.parse(json);
 }
 
-const schema = loadGdDictionary(path.join(PROJECT_ROOT, "net/protocol/protocol_schema.gd"), "CLASSES");
+// Message IDs and classes must come from the same generated battle protocol set.
+// It contains the complete common schema plus battle-only packet classes.
+const schema = loadGdDictionary(path.join(PROJECT_ROOT, "net/battle_protocol/protocol_schema.gd"), "CLASSES");
 const garageData = JSON.parse(fs.readFileSync(path.join(PUBLIC_ROOT, "godot/a/l/garage.json"), "utf8"));
 const helperData = JSON.parse(fs.readFileSync(path.join(PUBLIC_ROOT, "godot/a/l/helper.json"), "utf8"));
 const bagData = JSON.parse(fs.readFileSync(path.join(PUBLIC_ROOT, "godot/a/l/bag.json"), "utf8"));
@@ -49,9 +51,8 @@ const DEMO_HELPER_ID = Object.entries(helperData.tpl || {})
 if (!DEMO_HELPER_ID) throw new Error("No helper templates found in helper.json");
 const DEMO_HELPER_LEVEL = Number(DEMO_HELPER_ID[1][2]);
 const DEMO_TANK_IDS = Object.keys(garageData.tanks || {}).map(Number).filter(Number.isFinite).sort((a, b) => a - b);
-// game_client.gd uses battle_protocol/message_ids.gd while protocol_codec.gd
-// decodes classes from net/protocol/protocol_schema.gd. Keep the server's ID
-// table aligned with the client entry point; the battle table includes extra IDs.
+// The active battle client uses the battle_protocol ID/schema pair. Keep the
+// local server on that same pair so battle-only classes are decoded as well.
 const idsSource = fs.readFileSync(path.join(PROJECT_ROOT, "net/battle_protocol/message_ids.gd"), "utf8");
 const byId = new Map();
 for (const match of idsSource.matchAll(/^\s*(\d+):\s*"([^"]+)"/gm)) byId.set(Number(match[1]), match[2]);
@@ -238,12 +239,20 @@ function saveProfile(key, profile) {
 function ensureDemoLoadout(profile) {
   if (profile.username.toLowerCase() !== "demo1") return false;
   let changed = false;
-  if (!Array.isArray(profile.tanks) || profile.tanks.length !== DEMO_TANK_IDS.length || profile.tanks.some(tank => Number(tank.level) !== 6) || Number(profile.tanks[0]?.extFlag || 0) !== 2) {
+  const hasFullRoster = Array.isArray(profile.tanks) && profile.tanks.length === DEMO_TANK_IDS.length
+    && profile.tanks.every((tank, index) => Number(tank.templateId) === DEMO_TANK_IDS[index] && Number(tank.level) === 6);
+  if (!hasFullRoster) {
     profile.tanks = DEMO_TANK_IDS.map((templateId, index) => ({
       uuid: `demo1-tank-${templateId}`, templateId, level: 6, exp: 0, container: 0, slot: index,
       extFlag: index === 0 ? 2 : 0,
     }));
     changed = true;
+  } else {
+    const mains = profile.tanks.filter(tank => (Number(tank.extFlag || 0) & 2) !== 0);
+    if (mains.length !== 1) {
+      for (let index = 0; index < profile.tanks.length; index++) profile.tanks[index].extFlag = index === 0 ? 2 : 0;
+      changed = true;
+    }
   }
   if (!Array.isArray(profile.items) || !profile.items.some(item => Number(item.templateId) === Number(DEMO_HELPER_ID[0]) && Number(item.level) === DEMO_HELPER_LEVEL)) {
     profile.items = (Array.isArray(profile.items) ? profile.items.filter(item => Number(item.container) !== 5) : []).concat([{
@@ -277,7 +286,8 @@ function ensureStarterTank(profile) {
 function tankPacket(tank) {
   return {
     m_tankUuid: tank.uuid, m_tpltId: tank.templateId, m_level: tank.level, m_nExp: tank.exp,
-    m_contType: tank.container, m_extFlag: Number(tank.extFlag || 0), m_externalId: 0,
+    m_contType: tank.container, m_extFlag: Number(tank.extFlag || 0), m_externalId: Number(tank.externalId || 0),
+    m_haloId: Number(tank.haloId || 0), m_skinFrameType: Number(tank.skinFrameType || 0),
   };
 }
 
@@ -302,9 +312,52 @@ function characterBrief(profile, account) {
   Object.assign(brief.otherData, {
     tankId: Number(tank.templateId), tankLevel: Number(tank.level || 1), btItemId: Number(helper.templateId || 0),
     btLevel: Number(helper.level || 0), btRank: Number(helper.rank || 0),
+    tankExternal: Number(tank.externalId || 0), haloId: Number(tank.haloId || 0),
+    skinFrameType: Number(tank.skinFrameType || 0),
+    commandSkill: Number(garageData.tanks[String(tank.templateId)]?.skills?.[0] || 0),
   });
   brief.bCamp = 1;
   return brief;
+}
+
+function battleSpawnPoint(mapId) {
+  const file = path.join(PUBLIC_ROOT, "godot", "a", "m", String(mapId), "map.json");
+  try {
+    const document = JSON.parse(fs.readFileSync(file, "utf8"));
+    const points = (document.chunks || []).filter(chunk => Number(chunk.tag) === 3)
+      .flatMap(chunk => chunk.data?.points || []).filter(point => Number(point.iCamp) === 1);
+    if (points.length) {
+      const point = points[0];
+      return { x: Number(point.iCenterX) || 0, y: Number(point.iCenterY) || 0 };
+    }
+    return { x: Math.floor(Number(document.header?.mapWidth || 1200) / 2), y: Math.floor(Number(document.header?.mapHeight || 900) / 2) };
+  } catch (_error) {
+    return { x: 600, y: 450 };
+  }
+}
+
+function battleTankInfo(profile, account, mapId) {
+  const selected = (profile.tanks || []).find(row => Number(row.extFlag || 0) === 2)
+    || (profile.tanks || [])[0] || { templateId: 10000001, level: 1 };
+  const spawn = battleSpawnPoint(mapId);
+  const tankInfo = defaultClass("sixcube.protocol.TankMessage.TankInfo");
+  Object.assign(tankInfo, {
+    m_objId: account, m_acctOid: account,
+    m_x: Math.max(-32768, Math.min(32767, spawn.x)), m_y: Math.max(-32768, Math.min(32767, spawn.y)),
+    m_hp: 10000, m_maxHp: 10000, m_iStar: 1, m_iCamp: 1,
+    m_name: String(profile.character?.name || profile.username || "Người chơi"),
+    m_buffVec: [], m_lifeCount: 0, m_curBattleExp: 0, m_battleLevel: 1,
+    m_tankLevel: Math.max(1, Math.min(255, Number(selected.level || 1))),
+    m_mp: 1000, m_maxMp: 1000, m_shield: 0,
+  });
+  const skillIds = garageData.tanks[String(selected.templateId)]?.skills || [];
+  const skillSlots = skillIds[3] > 0
+    ? [[1, skillIds[0]], [2, skillIds[1]], [10, skillIds[3]], [13, skillIds[2]]]
+    : [[1, skillIds[0]], [2, skillIds[1]], [3, skillIds[2]]];
+  const skills = skillSlots.filter(([, id]) => Number(id) > 0)
+    .map(([slot, skillId]) => ({ nPropsId: Number(skillId), bSlotno: Number(slot), iCount: -1,
+      nEndTime: { lowpart: 0, hipart: 0 }, nCountCoolTime: { lowpart: 0, hipart: 0 } }));
+  return { tankInfo, skills };
 }
 
 function ensureGameData(profile) {
@@ -654,6 +707,11 @@ function websocket(req, socket, head) {
     const brief = characterBrief(profile, account);
     activeBattle = { mapId, sceneId, roomType, startedAt: Date.now(), finished: false, actions: 0, worldBoss };
     send("RoomMessage.NotifyStartGame", { m_nSceneId: sceneId, m_nMapId: mapId, m_type: roomType, m_charData: [brief], m_backData: [], m_bEnterType: 0 });
+    const spawn = battleTankInfo(profile, account, mapId);
+    send("TankMessage.NotifySelfData", {
+      m_selfData: spawn.tankInfo, m_fireRate: 600, m_speed: 220, m_skillVec: spawn.skills,
+      m_itemVec: [], m_nKillCount: 0, m_nDeadCount: 0, m_nAssistCount: 0,
+    });
     setTimeout(() => {
       if (activeBattle?.sceneId === sceneId && !activeBattle.finished) send("SceneMessage.NotifyBattleEnter", { m_nStartTime: Math.floor(Date.now() / 1000), m_bOverTime: 0 });
     }, 800);
@@ -1194,6 +1252,29 @@ function websocket(req, socket, head) {
           saveProfile(profileKey, profile);
           send("TankMessage.NotifyTankList", { m_tankVec: profile.tanks.map(tankPacket), m_notifyType: 1, m_contType: 0 });
         }
+        break;
+      }
+      case "TankMessage.RequestUseTankHalo": {
+        const profile = profiles.get(profileKey);
+        const uuid = String(packet.fields.m_sTankUUID || "");
+        const requested = Number(packet.fields.m_nHaloId || 0);
+        const allowed = new Set([5500002, 5500004, 5500005, 5500006, 5500007, 5500008]);
+        const tank = (profile?.tanks || []).find(row => row.uuid === uuid);
+        const ownsHalo = [...(profile?.items || []), ...(profile?.game?.inventory || [])]
+          .some(item => Number(item.container || item.m_contType || 0) === 9
+            && Number(item.templateId || item.m_templateId || 0) === requested
+            && (!(Number(item.extFlag || item.m_extFlag || 0) & 4) || Number(item.lifeTime || item.m_lifeTime || 0) > Math.floor(Date.now() / 1000)));
+        const success = Boolean(tank && (requested === 0
+          || (requested === 7003002 && Number(tank.level || 1) >= 6)
+          || (allowed.has(requested) && ownsHalo)));
+        if (success) {
+          tank.haloId = requested;
+          saveProfile(profileKey, profile);
+        }
+        send("TankMessage.NotifyUseTankHaloResult", {
+          m_bSuccess: success ? 1 : 0, m_sTankUUID: uuid,
+          m_nHaloId: success ? requested : Number(tank?.haloId || 0),
+        });
         break;
       }
       default:

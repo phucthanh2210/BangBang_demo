@@ -18,13 +18,26 @@ const SURFACE: Vector2 = Vector2(100, 120)
 const MASTER_ITEM: int = 7003002
 const MASTER_LEVEL: int = 6
 const FPS: float = 24.0
+const HALO_FALLBACK: Dictionary = {
+	5500002: ["buff/halo_halo_blue", "", 0.72],
+	5500005: ["buff/halo_halo_purple", "", 0.72],
+}
 
 
 
 static func halo_item(known: Dictionary, worn: int, level: int) -> int:
-	if worn > 0 and known.has(str(worn)):
+	if worn > 0 and supports_halo(known, worn):
 		return worn
 	return MASTER_ITEM if level >= MASTER_LEVEL and known.has(str(MASTER_ITEM)) else 0
+
+
+static func supports_halo(known: Dictionary, item: int) -> bool:
+	return known.has(str(item)) or HALO_FALLBACK.has(item)
+
+
+static func halo_effects(pack, item: int) -> Array:
+	var keys: Array = pack.halo_ui(item)
+	return keys if keys.size() >= 2 else HALO_FALLBACK.get(item, keys)
 
 
 static func level_fx_tier(level: int) -> int:
@@ -59,9 +72,9 @@ static func draw(canvas: CanvasItem, pack, face: String, item: int, center: Vect
 	if face.is_empty():
 		return false
 	var origin: Vector2 = center - Vector2(BOX, BOX) * 0.5 * zoom
-	var keys: Array = pack.halo_ui(item) if item > 0 else []
+	var keys: Array = halo_effects(pack, item) if item > 0 else []
 	var ring: float = zoom * (float(keys[2]) if keys.size() > 2 else 1.0)
-	if keys.size() >= 2:
+	if not keys.is_empty() and not str(keys[0]).is_empty():
 		_layer(canvas, pack.effect(str(keys[0])), origin + BOTTOM * zoom, ring, time, clip, mask)
 	var film: Array = movie(pack.garage, face)
 	var part: Dictionary = {}
@@ -88,7 +101,7 @@ static func draw(canvas: CanvasItem, pack, face: String, item: int, center: Vect
 				canvas.draw_texture_rect(picture, spot, false)
 			else:
 				_cut(canvas, picture, spot, Rect2(Vector2.ZERO, picture.get_size()), clip)
-	if keys.size() >= 2:
+	if keys.size() >= 2 and not str(keys[1]).is_empty():
 		_layer(canvas, pack.effect(str(keys[1])), origin + SURFACE * zoom, ring, time, clip, mask)
 	return true
 
@@ -152,13 +165,13 @@ static func hexagon(c: Vector2, r: float) -> PackedVector2Array:
 
 
 static func ring(canvas: CanvasItem, pack, item: int, at: Vector2, zoom: float, time: float, layers: int = 0) -> bool:
-	var keys: Array = pack.halo_ui(item) if item > 0 else []
-	if keys.size() < 2:
+	var keys: Array = halo_effects(pack, item) if item > 0 else []
+	if keys.is_empty():
 		return false
 	var scale: float = zoom * (float(keys[2]) if keys.size() > 2 else 1.0)
-	if layers != 2:
+	if layers != 2 and not str(keys[0]).is_empty():
 		_layer(canvas, pack.effect(str(keys[0])), at, scale, time)
-	if layers != 1:
+	if keys.size() >= 2 and layers != 1 and not str(keys[1]).is_empty():
 		_layer(canvas, pack.effect(str(keys[1])), at + (SURFACE - BOTTOM) * zoom, scale, time)
 	return true
 

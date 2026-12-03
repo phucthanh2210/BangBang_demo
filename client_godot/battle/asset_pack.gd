@@ -53,6 +53,7 @@ var fx: Dictionary = {}
 var _known_skills: Dictionary = {}
 var _effects: Dictionary = {}
 var _effect_loading: Dictionary = {}
+var _effect_failed_at: Dictionary = {}
 var _idle: Array[HTTPRequest] = []
 var _pool: Array[HTTPRequest] = []
 var _bg_on: bool = false
@@ -1631,8 +1632,12 @@ func effect(key: String, slow: bool = false) -> Dictionary:
 	if slow and _pc_battle:
 		_pc_want[key] = true
 	if _effects.has(key):
-		_fx_used[key] = Time.get_ticks_msec()
-		return _effects[key] if _effects[key] != null else {}
+		if _effects[key] == null and Time.get_ticks_msec() - int(_effect_failed_at.get(key, 0)) >= int(RETRY_KEEP * 1000.0):
+			_effects.erase(key)
+			_effect_failed_at.erase(key)
+		else:
+			_fx_used[key] = Time.get_ticks_msec()
+			return _effects[key] if _effects[key] != null else {}
 	if _effect_loading.has(key):
 		if not slow and bool(_effect_loading[key]):
 			_effect_loading[key] = false
@@ -2043,6 +2048,10 @@ func effect_failed(key: String) -> bool:
 func _effect_done(key: String, value: Variant) -> void :
 	_effects[key] = value
 	_effect_loading.erase(key)
+	if value == null:
+		_effect_failed_at[key] = Time.get_ticks_msec()
+	else:
+		_effect_failed_at.erase(key)
 	if value is Dictionary:
 		var px: int = 0
 		for page: Variant in value.pages:
@@ -2059,6 +2068,9 @@ func _effect_done(key: String, value: Variant) -> void :
 		else:
 			_fx_used[key] = Time.get_ticks_msec()
 			pc_fit()
+	# Portraits and halo rings can request effect textures during draw. Notify
+	# the scene when async decoding completes so they repaint with the loaded FX.
+	picture_ready.emit("e/" + key)
 
 func _component(cid: int, done: Callable) -> void :
 	if _components.has(cid):
