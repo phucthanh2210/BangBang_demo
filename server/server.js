@@ -156,9 +156,9 @@ function parseProtocolFrame(data) {
   const size = data.readUInt16LE(0);
   if (size !== data.length) throw new Error("protocol frame length mismatch");
   const id = data.readUInt16LE(2); const className = byId.get(id);
-  if (!className) return { id, className: "", fields: {} };
+  if (!className) return { id, className: "", fields: {}, body: data.subarray(8) };
   const cursor = { offset: 8 };
-  return { id, className: className.replace("sixcube.protocol.", ""), fields: decodeClass(className, data, cursor) };
+  return { id, className: className.replace("sixcube.protocol.", ""), fields: decodeClass(className, data, cursor), body: data.subarray(8) };
 }
 
 const tokens = new Map();
@@ -256,6 +256,24 @@ function ensureDemoLoadout(profile) {
   return changed;
 }
 
+function ensureStarterTank(profile) {
+  let changed = false;
+  if (!Array.isArray(profile.tanks) || profile.tanks.length === 0) {
+    profile.tanks = [{ uuid: `starter-${profile.accountId}`, templateId: 10000001, level: 1, exp: 0, container: 0, slot: 0, extFlag: 2 }];
+    changed = true;
+  }
+  if (!Array.isArray(profile.items)) profile.items = [];
+  if (!profile.items.some(item => Number(item.container) === 5)) {
+    const helperId = Number(Object.keys(helperData.tpl || {})[0] || DEMO_HELPER_ID[0] || 0);
+    if (helperId > 0) {
+      profile.items.push({ uuid: `starter-helper-${profile.accountId}`, templateId: helperId, level: 1,
+        upLevel: 0, exp: 0, rank: 0, upCost: 0, rankCost: 0, container: 5, slot: 0 });
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 function tankPacket(tank) {
   return {
     m_tankUuid: tank.uuid, m_tpltId: tank.templateId, m_level: tank.level, m_nExp: tank.exp,
@@ -273,7 +291,9 @@ function itemPacket(item) {
 
 function characterBrief(profile, account) {
   const tank = (profile.tanks || []).find(row => Number(row.extFlag || 0) === 2) || (profile.tanks || [])[0] || { templateId: 10000001, level: 1 };
-  const helper = (profile.items || []).find(row => Number(row.container) === 5) || {};
+  const helperUuid = String(profile.game?.battleHelperUuid || "");
+  const helper = (profile.items || []).find(row => Number(row.container) === 5 && (!helperUuid || row.uuid === helperUuid))
+    || (profile.items || []).find(row => Number(row.container) === 5) || {};
   const brief = defaultClass("sixcube.protocol.BulkDataType.CHAR_BRIEF");
   Object.assign(brief.charData, {
     nAcctId: account, szCharUuid: profile.character.uuid, szName: profile.character.name,
@@ -355,7 +375,8 @@ function sendRawU32(socket, id, values) {
 
 function sendSignIn(socket, profile) {
   const info = profile.game.events.signIn;
-  const flags = (info.days || []).reduce((bits, day) => bits | (1 << (Number(day) - 1)), 0);
+  // The client's sign-in panel checks bit N for calendar day N (bit 0 unused).
+  const flags = (info.days || []).reduce((bits, day) => bits | (1 << Number(day)), 0);
   sendRawU32(socket, 1400, [flags, 0, info.year, info.month, info.day, info.count, info.stage]);
 }
 
@@ -603,7 +624,7 @@ function websocket(req, socket, head) {
   const role = new URL(req.url, "http://localhost").pathname.split("/").pop();
   let buffer = head.length ? Buffer.from(head) : Buffer.alloc(0);
   let username = ""; let profileKey = ""; let sessionKey = 0; let account = 0;
-  let currentRoom = null; let activeBattle = null;
+  let currentRoom = null; let activeBattle = null; let pendingBattle = null;
 
   function send(shortName, fields) { sendWsFrame(socket, 2, encodeMessage(shortName, fields)); }
   function sendVersion() { sendWsFrame(socket, 2, encodeVersionReply()); }
@@ -626,7 +647,8 @@ function websocket(req, socket, head) {
     const profile = profiles.get(profileKey);
     const map = pveMaps[String(mapId)];
     const worldBoss = mapId === 40002;
-    if (!profile || (!map && !worldBoss)) return false;
+    const battleRoom = [1, 2, 3, 4, 6, 8, 9, 11, 12, 13, 100].includes(Number(roomType));
+    if (!profile || (!map && !worldBoss && !(battleRoom && mapInfo[String(mapId)]))) return false;
     ensureGameData(profile);
     const sceneId = crypto.randomBytes(4).readUInt32LE(0) || 1;
     const brief = characterBrief(profile, account);
@@ -638,6 +660,55 @@ function websocket(req, socket, head) {
     // A scripted local encounter ensures the client can reach its existing PvE result UI.
     setTimeout(() => finishPve(sceneId), PVE_CLEAR_MS);
     return true;
+  }
+  function startTankSelection(mapId, roomType = 4) {
+    const profile = profiles.get(profileKey);
+    if (!profile) return false;
+    if (pendingBattle) return false;
+    ensureGameData(profile);
+    if (ensureStarterTank(profile)) saveProfile(profileKey, profile);
+    const sceneId = crypto.randomBytes(4).readUInt32LE(0) || 1;
+    pendingBattle = { mapId, roomType, sceneId };
+    const brief = characterBrief(profile, account);
+    send("RoomMessage.NotifyPairSceneStart", {
+      m_nSceneId: sceneId, m_nMapId: mapId, m_type: roomType, m_charData: [brief],
+      m_lockCharIdVec: [], m_nTime: Math.floor(Date.now() / 1000) + 45,
+    });
+    setTimeout(() => {
+      if (pendingBattle?.sceneId === sceneId) {
+        pendingBattle = null;
+        send("RoomMessage.NotifyStopMatch", {});
+      }
+    }, 60000);
+    return true;
+  }
+  function selectBattleTank(body) {
+    if (!pendingBattle || body.length < 13 || body.readUInt32LE(0) !== pendingBattle.sceneId) return;
+    const profile = profiles.get(profileKey);
+    if (!profile) return;
+    const templateId = body.readUInt32LE(4);
+    const container = body.readUInt32LE(8);
+    const tank = (profile.tanks || []).find(row => Number(row.templateId) === templateId && Number(row.container || 0) === container);
+    if (!tank) return;
+    for (const row of profile.tanks) row.extFlag = row === tank ? 2 : 0;
+    saveProfile(profileKey, profile);
+    const brief = characterBrief(profile, account);
+    send("SceneMessage.NotifyTankSelected", {
+      m_nCharOid: account, m_nTankId: templateId, m_nTankCont: container,
+      m_nTankExt: Number(tank.externalId || 0), m_nSkinFrameType: 0,
+      m_nCommandSkill: Number((garageData.tanks[String(templateId)]?.skills || [])[0] || 0),
+    });
+    send("TankMessage.NotifyTankList", { m_tankVec: (profile.tanks || []).map(tankPacket), m_notifyType: 1, m_contType: 0 });
+    pendingBattle.tank = templateId;
+    pendingBattle.container = container;
+    pendingBattle.brief = brief;
+  }
+  function lockBattleTank(body) {
+    if (!pendingBattle || body.length < 4 || body.readUInt32LE(0) !== pendingBattle.sceneId || !pendingBattle.tank) return;
+    const chosen = pendingBattle;
+    send("SceneMessage.NotifyTankLocked", { m_nCharOid: account, m_nTankId: chosen.tank, m_nTankCont: chosen.container });
+    pendingBattle = null;
+    beginPve(chosen.mapId, chosen.roomType);
   }
   function finishPve(sceneId) {
     const battle = activeBattle;
@@ -711,6 +782,24 @@ function websocket(req, socket, head) {
   function handlePacket(payload) {
     let packet;
     try { packet = parseProtocolFrame(payload); } catch (error) { console.warn(`[ws:${role}] bad packet: ${error.message}`); return; }
+    if (packet.id === 215) { selectBattleTank(packet.body); return; }
+    if (packet.id === 614) { lockBattleTank(packet.body); return; }
+    if (packet.id === 166) {
+      const profile = profiles.get(profileKey);
+      const body = packet.body;
+      if (profile && body.length >= 2) {
+        const length = body.readUInt16LE(0);
+        const uuid = body.toString("utf8", 2, 2 + length);
+        const helper = (profile.items || []).find(row => row.uuid === uuid && Number(row.container) === 5);
+        if (helper) {
+          ensureGameData(profile);
+          profile.game.battleHelperUuid = uuid;
+          saveProfile(profileKey, profile);
+          sendRawPacket(socket, 1056, encodeScalar("utf8", uuid));
+        }
+      }
+      return;
+    }
     switch (packet.className) {
       case "AuthMessage.RequestProtocolVersion": sendVersion(); break;
       case "AuthMessage.RequestAuthLogin": {
@@ -741,7 +830,11 @@ function websocket(req, socket, head) {
         const profile = profiles.get(profileKey);
         if (profile) {
           ensureGameData(profile);
-          const loadoutChanged = ensureDemoLoadout(profile);
+          let loadoutChanged = ensureDemoLoadout(profile) | ensureStarterTank(profile);
+          if (!profile.game.battleHelperUuid) {
+            profile.game.battleHelperUuid = (profile.items || []).find(item => Number(item.container) === 5)?.uuid || "";
+            loadoutChanged = 1;
+          }
           profile.progress.worldEntries = Number(profile.progress?.worldEntries || 0) + 1;
           profile.progress.lastWorldAt = new Date().toISOString();
           saveProfile(profileKey, profile);
@@ -763,17 +856,19 @@ function websocket(req, socket, head) {
           send("ItemMessage.NotifyItemList", { m_contType: 2, m_itemVec: profile.game.inventory.map(itemPacket), m_notifyType: 1 });
           send("ItemMessage.NotifyItemList", { m_contType: 3, m_itemVec: [], m_notifyType: 1 });
           send("ItemMessage.NotifyItemList", { m_contType: 5, m_itemVec: (profile.items || []).filter(item => Number(item.container) === 5).map(itemPacket), m_notifyType: 1 });
+          const battleHelper = String(profile.game.battleHelperUuid || (profile.items || []).find(item => Number(item.container) === 5)?.uuid || "");
+          if (battleHelper) sendRawPacket(socket, 1056, encodeScalar("utf8", battleHelper));
           return;
         }
         send("WorldMessage.WorldEnterConfirm", { m_account_oid: account, m_game_token: sessionKey });
         break;
       }
       case "ChapterMessage.RequestSelectTutorMap": {
-        beginPve(Number(packet.fields.m_nMapId || 0), 4);
+        startTankSelection(Number(packet.fields.m_nMapId || 0), 4);
         break;
       }
       case "ChapterMessage.RequestSelectTankTrialMap": {
-        beginPve(Number(packet.fields.m_nMapId || 0), 4);
+        startTankSelection(Number(packet.fields.m_nMapId || 0), 4);
         break;
       }
       case "RoomMessage.RequestCreateRoom": {
@@ -781,8 +876,15 @@ function websocket(req, socket, head) {
         break;
       }
       case "RoomMessage.RequestJoinRoom": {
-        const mapId = Number(packet.fields.m_mapId || currentRoom?.mapId || 0);
-        enterPveRoom(mapId, Number(packet.fields.m_bType || 4));
+        const roomId = Number(packet.fields.m_nRoomId || 0);
+        const roomType = Number(packet.fields.m_bType || 4);
+        if (!roomId && [2, 3, 4, 6, 8, 9, 11, 12, 13, 100].includes(roomType)) {
+          const mapId = Number(packet.fields.m_mapId || (roomType === 3 || roomType === 4 || roomType === 8 ? 201 : 35));
+          startTankSelection(mapId, roomType);
+        } else {
+          const mapId = Number(packet.fields.m_mapId || currentRoom?.mapId || 0);
+          enterPveRoom(mapId, roomType);
+        }
         break;
       }
       case "RoomMessage.RequestSetMap": {
@@ -795,7 +897,7 @@ function websocket(req, socket, head) {
       }
       case "RoomMessage.RequestRoomOp": {
         const op = Number(packet.fields.m_roomOp || 0);
-        if (op === 24 && currentRoom) beginPve(currentRoom.mapId, currentRoom.roomType);
+        if (op === 24 && currentRoom) startTankSelection(currentRoom.mapId, currentRoom.roomType);
         else if ([2, 3].includes(op) && currentRoom) send("RoomMessage.NotifyRoomOp", { m_roomOp: op, m_nStartOid: account, m_nTarget: account });
         else if (op === 1 && currentRoom) {
           send("RoomMessage.NotifyRoomOp", { m_roomOp: 1, m_nStartOid: account, m_nTarget: account });
@@ -804,10 +906,24 @@ function websocket(req, socket, head) {
         break;
       }
       case "RoomMessage.RequestStartMatch": {
-        if (currentRoom) beginPve(currentRoom.mapId, currentRoom.roomType);
+        const roomType = Number(packet.fields.m_bType || currentRoom?.roomType || 2);
+        if (currentRoom) startTankSelection(currentRoom.mapId, currentRoom.roomType);
+        else if ([2, 9, 11, 13, 100].includes(roomType)) startTankSelection(35, roomType);
+        break;
+      }
+      case "RoomMessage.RequestStopMatch": {
+        if (pendingBattle) {
+          pendingBattle = null;
+          send("RoomMessage.NotifyStopMatch", {});
+        }
         break;
       }
       case "RoomMessage.RequestExitBattleEnd": {
+        if (pendingBattle) {
+          pendingBattle = null;
+          send("RoomMessage.NotifyStopMatch", {});
+          break;
+        }
         if (activeBattle) {
           if (activeBattle.worldBoss) finishPve(activeBattle.sceneId);
           else {
@@ -914,7 +1030,7 @@ function websocket(req, socket, head) {
           ensureGameData(profile);
           const boss = profile.game.events.boss;
           send("ActivityMessage.ActivityNotifyBossData", { m_nActId: 8, m_iBossHp: boss.hp, m_iBossMaxHp: boss.maxHp, m_iHarm: boss.harm, m_nRank: boss.rank, m_nEnterCD: Number(boss.enterCd || 0), m_rankVec: [] });
-          if (Number(boss.hp) > 0 && Number(boss.enterCd || 0) <= Math.floor(Date.now() / 1000)) beginPve(40002, 4);
+          if (Number(boss.hp) > 0 && Number(boss.enterCd || 0) <= Math.floor(Date.now() / 1000)) startTankSelection(40002, 4);
         }
         break;
       }
@@ -1049,9 +1165,37 @@ function websocket(req, socket, head) {
         break;
       }
       case "TankMessage.RequestUseSkill":
-      case "SkillMessage.RequestAutoBullet":
+        if (activeBattle && !activeBattle.finished) {
+          const skill = { ...packet.fields, m_nCasterId: account };
+          send("SceneMessage.SyncSceneData", { m_moveVec: [], m_fireVec: [], m_skillVec: [skill], m_hpVec: [], m_deadVec: [], m_mpVec: [], m_blowUpVec: [], m_delVec: [], m_overVec: [], m_shieldVec: [] });
+        }
         recordBattleAction();
         break;
+      case "SkillMessage.RequestAutoBullet":
+        if (activeBattle && !activeBattle.finished) {
+          const profile = profiles.get(profileKey);
+          const selected = (profile?.tanks || []).find(row => Number(row.extFlag || 0) === 2) || (profile?.tanks || [])[0] || {};
+          const cls = Math.max(1, Number(garageData.tanks[String(selected.templateId)]?.cls || 1));
+          const bullet = Number(garageData.normal_bullets?.[cls - 1] || 301100);
+          send("SceneMessage.SyncSceneData", { m_moveVec: [], m_fireVec: [{
+            m_bullteId: crypto.randomBytes(4).readUInt32LE(0) || 1, m_objId: account,
+            m_startX: Number(packet.fields.m_startX), m_startY: Number(packet.fields.m_startY),
+            m_destX: Number(packet.fields.m_destX), m_destY: Number(packet.fields.m_destY),
+            m_iSpeed: 800, m_nTemplate: bullet,
+          }], m_skillVec: [], m_hpVec: [], m_deadVec: [], m_mpVec: [], m_blowUpVec: [], m_delVec: [], m_overVec: [], m_shieldVec: [] });
+        }
+        recordBattleAction();
+        break;
+      case "TankMessage.ChangeBattleTank": {
+        const profile = profiles.get(profileKey);
+        const tank = (profile?.tanks || []).find(row => row.uuid === String(packet.fields.m_tankUuid || ""));
+        if (profile && tank) {
+          for (const row of profile.tanks) row.extFlag = row === tank ? 2 : 0;
+          saveProfile(profileKey, profile);
+          send("TankMessage.NotifyTankList", { m_tankVec: profile.tanks.map(tankPacket), m_notifyType: 1, m_contType: 0 });
+        }
+        break;
+      }
       default:
         // Features outside the local demo protocols remain unsupported.
         break;

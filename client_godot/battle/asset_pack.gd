@@ -1722,6 +1722,12 @@ func picture(path: String) -> Texture2D:
 	var moving: Texture2D = _hc_moving(path)
 	if moving != null:
 		return moving
+	# A failed request is cached as null; retry it after a short cooldown so a
+	# temporary HTTP/decoder failure cannot leave shop and tank art blank forever.
+	if _pictures.has(path) and _pictures[path] == null and _qh1_fail.has(path) \
+			and Time.get_ticks_msec() - int(_qh1_fail[path]) >= int(RETRY_KEEP * 1000.0):
+		_pictures.erase(path)
+		_qh1_fail.erase(path)
 	if not ios_shrink:
 		_pic_used[path] = Time.get_ticks_msec()
 	if not _pictures.has(path):
