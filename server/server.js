@@ -12,9 +12,11 @@ const zlib = require("node:zlib");
 
 const HOST = process.env.BANGBANG_HOST || "127.0.0.1";
 const PORT = Number(process.env.BANGBANG_PORT || 8080);
+const PVE_CLEAR_MS = Number.isFinite(Number(process.env.BANGBANG_PVE_CLEAR_MS))
+  ? Math.max(1000, Math.min(600000, Number(process.env.BANGBANG_PVE_CLEAR_MS) || 90000)) : 90000;
 const PUBLIC_ROOT = path.resolve(__dirname, "public");
 const PROJECT_ROOT = path.resolve(__dirname, "../client_godot");
-const DATA_DIR = path.resolve(__dirname, "data");
+const DATA_DIR = path.resolve(process.env.BANGBANG_DATA_DIR || path.join(__dirname, "data"));
 const PROFILE_FILE = path.join(DATA_DIR, "profiles.json");
 
 function loadGdDictionary(file, constantName) {
@@ -36,6 +38,10 @@ const pveAtlas = fs.readFileSync(path.join(PROJECT_ROOT, "ui/pve_hall_atlas.gd")
 const pveCitiesMatch = pveAtlas.match(/^const CITIES\s*=\s*(\{.*\})\s*$/m);
 if (!pveCitiesMatch) throw new Error("Cannot read PVE city catalog from pve_hall_atlas.gd");
 const pveCities = JSON.parse(pveCitiesMatch[1].replace(/,\s*([}\]])/g, "$1"));
+const pveMapsMatch = pveAtlas.match(/^const MAPS\s*=\s*(\{.*\})\s*$/m);
+if (!pveMapsMatch) throw new Error("Cannot read PVE map catalog from pve_hall_atlas.gd");
+const pveMaps = JSON.parse(pveMapsMatch[1].replace(/,\s*([}\]])/g, "$1"));
+const mapInfo = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "assets/i18n/maps.json"), "utf8"));
 const questCatalog = Object.entries(questData.quests || {}).filter(([, row]) => Array.isArray(row) && Number(row[15]) === 1);
 const DEMO_HELPER_ID = Object.entries(helperData.tpl || {})
   .filter(([, row]) => Array.isArray(row) && Number.isInteger(Number(row[2])))
@@ -263,6 +269,22 @@ function itemPacket(item) {
     m_upLevel: item.upLevel, m_exp: item.exp, m_rank: item.rank, m_upCost: item.upCost,
     m_rankCost: item.rankCost, m_slotNo: item.slot,
   };
+}
+
+function characterBrief(profile, account) {
+  const tank = (profile.tanks || []).find(row => Number(row.extFlag || 0) === 2) || (profile.tanks || [])[0] || { templateId: 10000001, level: 1 };
+  const helper = (profile.items || []).find(row => Number(row.container) === 5) || {};
+  const brief = defaultClass("sixcube.protocol.BulkDataType.CHAR_BRIEF");
+  Object.assign(brief.charData, {
+    nAcctId: account, szCharUuid: profile.character.uuid, szName: profile.character.name,
+    bLevel: profile.character.level, bSex: profile.character.sex, nVipLevel: 0,
+  });
+  Object.assign(brief.otherData, {
+    tankId: Number(tank.templateId), tankLevel: Number(tank.level || 1), btItemId: Number(helper.templateId || 0),
+    btLevel: Number(helper.level || 0), btRank: Number(helper.rank || 0),
+  });
+  brief.bCamp = 1;
+  return brief;
 }
 
 function ensureGameData(profile) {
@@ -580,9 +602,111 @@ function websocket(req, socket, head) {
   const role = new URL(req.url, "http://localhost").pathname.split("/").pop();
   let buffer = head.length ? Buffer.from(head) : Buffer.alloc(0);
   let username = ""; let profileKey = ""; let sessionKey = 0; let account = 0;
+  let currentRoom = null; let activeBattle = null;
 
   function send(shortName, fields) { sendWsFrame(socket, 2, encodeMessage(shortName, fields)); }
   function sendVersion() { sendWsFrame(socket, 2, encodeVersionReply()); }
+  function enterPveRoom(mapId, roomType = 4) {
+    const profile = profiles.get(profileKey);
+    if (!profile || !pveMaps[String(mapId)]) return false;
+    ensureGameData(profile);
+    const brief = characterBrief(profile, account);
+    currentRoom = { id: (crypto.randomBytes(4).readUInt32LE(0) & 0x7fffffff) || 1, mapId, roomType, brief };
+    const roomConfig = defaultClass("sixcube.protocol.RoomMessage.ROOM_CONFIG");
+    roomConfig.m_nMapId = mapId;
+    send("RoomMessage.EnterRoomOk", {
+      m_nRoomId: currentRoom.id, m_nCreateId: account, m_nMax: 6, m_nMin: 1, m_nObNum: 0,
+      m_nPassword: 0, m_szName: "Phụ bản luyện tập", m_state: 1, m_bType: roomType, m_mode: 0,
+      roomConfig, charVec: [{ bReady: 0, bBattle: 0, charBrief: brief }], observerVec: [],
+    });
+    return true;
+  }
+  function beginPve(mapId, roomType = 4) {
+    const profile = profiles.get(profileKey);
+    const map = pveMaps[String(mapId)];
+    const worldBoss = mapId === 40002;
+    if (!profile || (!map && !worldBoss)) return false;
+    ensureGameData(profile);
+    const sceneId = crypto.randomBytes(4).readUInt32LE(0) || 1;
+    const brief = characterBrief(profile, account);
+    activeBattle = { mapId, sceneId, roomType, startedAt: Date.now(), finished: false, actions: 0, worldBoss };
+    send("RoomMessage.NotifyStartGame", { m_nSceneId: sceneId, m_nMapId: mapId, m_type: roomType, m_charData: [brief], m_backData: [], m_bEnterType: 0 });
+    setTimeout(() => {
+      if (activeBattle?.sceneId === sceneId && !activeBattle.finished) send("SceneMessage.NotifyBattleEnter", { m_nStartTime: Math.floor(Date.now() / 1000), m_bOverTime: 0 });
+    }, 800);
+    // A scripted local encounter ensures the client can reach its existing PvE result UI.
+    setTimeout(() => finishPve(sceneId), PVE_CLEAR_MS);
+    return true;
+  }
+  function finishPve(sceneId) {
+    const battle = activeBattle;
+    const profile = profiles.get(profileKey);
+    if (!battle || battle.sceneId !== sceneId || battle.finished || !profile) return;
+    battle.finished = true;
+    ensureGameData(profile);
+    const now = Math.floor(Date.now() / 1000);
+    if (battle.worldBoss) {
+      const boss = profile.game.events.boss;
+      const harm = Math.max(1000, battle.actions * 5000);
+      boss.hp = Math.max(1, Number(boss.hp || boss.maxHp) - harm);
+      boss.harm = Number(boss.harm || 0) + harm;
+      boss.enterCd = now + 20;
+      profile.game.currency.silver += 500;
+      saveProfile(profileKey, profile);
+      send("ActivityMessage.ActivityNotifyBossData", { m_nActId: 8, m_iBossHp: boss.hp, m_iBossMaxHp: boss.maxHp, m_iHarm: boss.harm, m_nRank: boss.rank, m_nEnterCD: boss.enterCd, m_rankVec: [] });
+      sendCurrency(send, profile);
+      send("SceneMessage.NotifyExitBattle", { m_nErrId: 0, m_nSceneId: battle.sceneId, m_nCharId: account, m_exitType: 0, m_isLook: 0 });
+      activeBattle = null;
+      return;
+    }
+    const cityEntry = Object.entries(pveCities).find(([, row]) => Number(row[1]) === battle.mapId || Number(row[2]) === battle.mapId);
+    if (cityEntry) {
+      const city = profile.game.pveCities[cityEntry[0]] ||= { value: 0, evalEasy: 0, evalDiff: 0, diffPass: 0, resetTime: 0 };
+      city.value = Number(city.value || 0) | 1;
+      city.evalEasy = 1;
+      city.diffPass = Math.max(1, Number(city.diffPass || 0));
+    }
+    const catalog = pveMaps[String(battle.mapId)] || [];
+    const rewardId = Array.isArray(catalog[7]) ? Number(catalog[7][0] || 0) : 0;
+    const rewardItems = rewardId > 0 ? [{ uuid: `pve-${battle.sceneId}-${rewardId}`, templateId: rewardId, count: 1, container: 2, slot: profile.game.inventory.length }] : [];
+    profile.game.inventory.push(...rewardItems);
+    profile.game.currency.silver += 1000;
+    profile.character.exp = Number(profile.character.exp || 0) + 100;
+    profile.game.pveRecords ||= {};
+    profile.game.pveRecords[String(battle.mapId)] = { pass: now, use: 1 };
+    const questChanged = advanceQuestProgress(profile, 74, 1);
+    saveProfile(profileKey, profile);
+    const tank = (profile.tanks || []).find(row => Number(row.extFlag || 0) === 2) || (profile.tanks || [])[0] || { templateId: 10000001 };
+    const settle = defaultClass("sixcube.protocol.BulkDataType.TankSettleInfo");
+    settle.m_charOid = account; settle.m_tankTpltId = Number(tank.templateId); settle.m_iStatData = Array(11).fill(0);
+    settle.m_iStatData[1] = 1; settle.m_iStatData[6] = 1000; settle.m_iStatData[10] = 100;
+    settle.m_isWin = 1; settle.m_camp = 1;
+    settle.m_expVec = [{ m_type: 0, m_value: 100 }];
+    settle.m_coinVec = [{ m_type: 0, m_value: 1000 }];
+    settle.m_evalPve = { m_iTotalEval: 3, m_iHarmEval: 3, m_iDeadEval: 3, m_iTimeEval: 3, m_iBoosterEval: 0 };
+    send("ItemMessage.NotifySettleAward", { m_opType: 14, m_info: {
+      m_cash: 0, m_gift: 0, m_golden: 1000, m_glory: 0,
+      m_settleItemVec: rewardId > 0 ? [{ m_nType: 0, m_itemVec: [{ m_itemId: rewardId, m_count: 1 }] }] : [],
+      m_tankVec: [], m_exp: 100, m_fizz: 0,
+    }, m_isShow: 1, m_nExtInfo: 0 });
+    send("SceneMessage.NotifyBattleEnd", {
+      m_nSceneId: battle.sceneId, m_nMapId: battle.mapId, m_battleTime: Math.max(1, Math.floor((Date.now() - battle.startedAt) / 1000)),
+      m_roomType: battle.roomType, m_winCamp: 1, m_winType: 1, m_rebLifeCount: 0, m_buleLifeCount: 0,
+      m_tankVec: [settle], m_escapeVec: [], m_svrExpRate: 1, m_tokengoldRate: 1, m_bpvpActOpen: 0,
+      m_nItemDropRate: 1, m_nKiller: account, m_nAssister: 0, m_nKDA: 0, m_nDestroyer: 0,
+      m_nVictoryMvp: account, m_nDefeatMvp: 0, m_sceneUuid: `local-${battle.sceneId}`,
+    });
+    sendCurrency(send, profile);
+    send("CharMessage.NotifyCharExp", { m_nExp: profile.character.exp, m_iAddExp: 100, m_type: 0 });
+    send("ItemMessage.NotifyItemList", { m_contType: 2, m_itemVec: profile.game.inventory.map(itemPacket), m_notifyType: 1 });
+    if (cityEntry) send("ChapterMessage.UpdateCityInfo", { m_infoVec: [{ m_cityId: Number(cityEntry[0]), m_value: profile.game.pveCities[cityEntry[0]].value, m_bEvalEasy: 1, m_bEvalDiff: 0, m_nDiffPass: 1, m_nResetTime: 0 }] });
+    if (questChanged) sendQuestList(send, profile);
+  }
+  function recordBattleAction() {
+    if (!activeBattle || activeBattle.finished) return;
+    activeBattle.actions++;
+    if (activeBattle.actions >= 12) finishPve(activeBattle.sceneId);
+  }
   function handlePacket(payload) {
     let packet;
     try { packet = parseProtocolFrame(payload); } catch (error) { console.warn(`[ws:${role}] bad packet: ${error.message}`); return; }
@@ -641,6 +765,55 @@ function websocket(req, socket, head) {
           return;
         }
         send("WorldMessage.WorldEnterConfirm", { m_account_oid: account, m_game_token: sessionKey });
+        break;
+      }
+      case "ChapterMessage.RequestSelectTutorMap": {
+        beginPve(Number(packet.fields.m_nMapId || 0), 4);
+        break;
+      }
+      case "ChapterMessage.RequestSelectTankTrialMap": {
+        beginPve(Number(packet.fields.m_nMapId || 0), 4);
+        break;
+      }
+      case "RoomMessage.RequestCreateRoom": {
+        enterPveRoom(Number(packet.fields.m_mapId || 0), Number(packet.fields.m_bType || 4));
+        break;
+      }
+      case "RoomMessage.RequestJoinRoom": {
+        const mapId = Number(packet.fields.m_mapId || currentRoom?.mapId || 0);
+        enterPveRoom(mapId, Number(packet.fields.m_bType || 4));
+        break;
+      }
+      case "RoomMessage.RequestSetMap": {
+        const mapId = Number(packet.fields.m_nMapId || 0);
+        if (currentRoom && pveMaps[String(mapId)]) {
+          currentRoom.mapId = mapId;
+          send("RoomMessage.NotifyRoomMap", { m_nMapId: mapId });
+        }
+        break;
+      }
+      case "RoomMessage.RequestRoomOp": {
+        const op = Number(packet.fields.m_roomOp || 0);
+        if (op === 24 && currentRoom) beginPve(currentRoom.mapId, currentRoom.roomType);
+        else if ([2, 3].includes(op) && currentRoom) send("RoomMessage.NotifyRoomOp", { m_roomOp: op, m_nStartOid: account, m_nTarget: account });
+        else if (op === 1 && currentRoom) {
+          send("RoomMessage.NotifyRoomOp", { m_roomOp: 1, m_nStartOid: account, m_nTarget: account });
+          currentRoom = null;
+        }
+        break;
+      }
+      case "RoomMessage.RequestStartMatch": {
+        if (currentRoom) beginPve(currentRoom.mapId, currentRoom.roomType);
+        break;
+      }
+      case "RoomMessage.RequestExitBattleEnd": {
+        if (activeBattle) {
+          if (activeBattle.worldBoss) finishPve(activeBattle.sceneId);
+          else {
+            send("SceneMessage.NotifyExitBattle", { m_nErrId: 0, m_nSceneId: activeBattle.sceneId, m_nCharId: account, m_exitType: 0, m_isLook: 0 });
+            activeBattle = null;
+          }
+        }
         break;
       }
       case "QuestMessage.RequestOpenUI": {
@@ -736,7 +909,12 @@ function websocket(req, socket, head) {
       }
       case "ActivityMessage.ActivityEnterBoss": {
         const profile = profiles.get(profileKey);
-        if (profile) { ensureGameData(profile); send("ActivityMessage.ActivityNotifyBossData", { m_nActId: 8, m_iBossHp: profile.game.events.boss.hp, m_iBossMaxHp: profile.game.events.boss.maxHp, m_iHarm: profile.game.events.boss.harm, m_nRank: profile.game.events.boss.rank, m_nEnterCD: 0, m_rankVec: [] }); }
+        if (profile) {
+          ensureGameData(profile);
+          const boss = profile.game.events.boss;
+          send("ActivityMessage.ActivityNotifyBossData", { m_nActId: 8, m_iBossHp: boss.hp, m_iBossMaxHp: boss.maxHp, m_iHarm: boss.harm, m_nRank: boss.rank, m_nEnterCD: Number(boss.enterCd || 0), m_rankVec: [] });
+          if (Number(boss.hp) > 0 && Number(boss.enterCd || 0) <= Math.floor(Date.now() / 1000)) beginPve(40002, 4);
+        }
         break;
       }
       case "AwardMessage.RequestDrawAward": {
@@ -869,8 +1047,12 @@ function websocket(req, socket, head) {
         send("SystemMessage.NotifyPingGateSvr", { m_recvTime: { lowpart: Date.now() >>> 0, hipart: Math.floor(Date.now() / 0x100000000) }, m_time: Math.floor(Date.now() / 1000) >>> 0 });
         break;
       }
+      case "TankMessage.RequestUseSkill":
+      case "SkillMessage.RequestAutoBullet":
+        recordBattleAction();
+        break;
       default:
-        // Other requests are intentionally ignored in this first lobby-only mock.
+        // Features outside the local demo protocols remain unsupported.
         break;
     }
   }
@@ -896,7 +1078,7 @@ function websocket(req, socket, head) {
   }
   socket.on("data", consume);
   socket.on("error", () => {});
-  socket.on("close", () => {});
+  socket.on("close", () => { activeBattle = null; currentRoom = null; });
   // The client FrameStream expects a two-byte zero greeting before protocol frames.
   sendWsFrame(socket, 2, Buffer.from([0, 0]));
   if (head.length) consume(head);
