@@ -1,7 +1,8 @@
 "use strict";
 
 // Local-only demo bridge for the decompiled BangBang client.
-// It deliberately accepts throwaway credentials and keeps all state in memory.
+// It deliberately accepts throwaway credentials; progress is persisted locally,
+// while short-lived auth tokens and sessions remain in memory.
 // Do not expose this server to a network or use a real account password.
 
 const http = require("node:http");
@@ -196,14 +197,24 @@ function newProfile(username, password) {
 }
 
 function loadProfiles() {
+  let source;
   try {
-    const parsed = JSON.parse(fs.readFileSync(PROFILE_FILE, "utf8"));
-    if (parsed?.version !== 1 || !parsed.profiles || typeof parsed.profiles !== "object") return new Map();
-    return new Map(Object.entries(parsed.profiles).filter(([key, value]) => /^[a-z0-9_.-]{1,48}$/.test(key) && value && typeof value === "object"));
+    source = fs.readFileSync(PROFILE_FILE, "utf8");
   } catch (error) {
-    if (error.code !== "ENOENT") console.warn(`Could not load demo profiles: ${error.message}`);
-    return new Map();
+    if (error.code === "ENOENT") return new Map();
+    throw new Error(`Cannot safely read demo profiles at ${PROFILE_FILE}: ${error.message}`);
   }
+  let parsed;
+  try { parsed = JSON.parse(source); }
+  catch (error) { throw new Error(`Demo profile data is not valid JSON at ${PROFILE_FILE}: ${error.message}`); }
+  if (parsed?.version !== 1 || !parsed.profiles || typeof parsed.profiles !== "object" || Array.isArray(parsed.profiles)) {
+    throw new Error(`Demo profile data has an unsupported format at ${PROFILE_FILE}; refusing to start to protect saved progress.`);
+  }
+  const rows = Object.entries(parsed.profiles);
+  if (rows.some(([key, value]) => !/^[a-z0-9_.-]{1,48}$/.test(key) || !value || typeof value !== "object" || Array.isArray(value))) {
+    throw new Error(`Demo profile data contains an invalid account record at ${PROFILE_FILE}; refusing to start to protect saved progress.`);
+  }
+  return new Map(rows);
 }
 
 function saveProfiles() {
@@ -468,13 +479,17 @@ function advanceQuestProgress(profile, checkType, amount) {
 }
 
 function tokenFor(profileKey) {
+  const now = Date.now();
+  for (const [token, item] of tokens) if (item.expiresAt <= now) tokens.delete(token);
+  for (const [key, item] of sessions) if (item.expiresAt <= now) sessions.delete(key);
   const token = crypto.randomBytes(24).toString("base64url");
-  tokens.set(token, profileKey); return token;
+  tokens.set(token, { profileKey, expiresAt: now + 5 * 60 * 1000 });
+  return token;
 }
 
 function json(res, status, value) {
   const body = Buffer.from(JSON.stringify(value));
-  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Content-Length": body.length, "Cache-Control": "no-store", "Access-Control-Allow-Origin": "*" });
+  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Content-Length": body.length, "Cache-Control": "no-store" });
   res.end(body);
 }
 
@@ -496,7 +511,7 @@ function xmlEscape(value) {
 }
 function xml(res, value) {
   const body = Buffer.from(value, "utf8");
-  res.writeHead(200, { "Content-Type": "application/xml; charset=utf-8", "Content-Length": body.length, "Cache-Control": "no-store", "Access-Control-Allow-Origin": "*" });
+  res.writeHead(200, { "Content-Type": "application/xml; charset=utf-8", "Content-Length": body.length, "Cache-Control": "no-store" });
   res.end(body);
 }
 function activityXml() {
@@ -575,6 +590,18 @@ function demoCaptchaPng() {
 }
 const CAPTCHA_PNG = demoCaptchaPng().toString("base64");
 
+function isAllowedLocalOrigin(value) {
+  if (!value) return true;
+  try {
+    const origin = new URL(value);
+    const localHost = ["127.0.0.1", "localhost", "[::1]"].includes(origin.hostname);
+    const actualPort = Number(origin.port || 80);
+    return localHost && origin.protocol === "http:" && actualPort === PORT;
+  } catch (_error) {
+    return false;
+  }
+}
+
 function captchaId() {
   const now = Date.now();
   for (const [id, item] of captchas) if (item.expiresAt <= now) captchas.delete(id);
@@ -584,14 +611,23 @@ function captchaId() {
 }
 
 const server = http.createServer(async (req, res) => {
+  const origin = req.headers.origin;
+  if (!isAllowedLocalOrigin(origin)) {
+    res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+    return res.end("Forbidden origin");
+  }
+  if (origin) {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Vary", "Origin");
+  }
   const url = new URL(req.url, `http://${req.headers.host || `${HOST}:${PORT}`}`);
-  if (req.method === "OPTIONS") { res.writeHead(204, { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "Content-Type, X-Client-Instance", "Access-Control-Allow-Methods": "GET, POST, OPTIONS" }); return res.end(); }
+  if (req.method === "OPTIONS") { res.writeHead(204, { "Access-Control-Allow-Headers": "Content-Type, X-Client-Instance", "Access-Control-Allow-Methods": "GET, POST, OPTIONS" }); return res.end(); }
   if (req.method === "GET" && url.pathname === "/") return json(res, 200, { ok: true, mode: "local-demo", message: "BangBang local demo server is running", health: "/health" });
   if (url.pathname === "/health") return json(res, 200, { ok: true, mode: "local-demo" });
   if (req.method === "GET" && url.pathname === "/goodsshopquery.php") return xml(res, shopCatalogXml(Math.max(1, Math.min(9, Number(url.searchParams.get("gt") || 1)))));
   if (req.method === "GET" && url.pathname === "/xml/ActivityTemplate_table.xml") return xml(res, activityXml());
   if (req.method === "GET" && url.pathname === "/xml/ItemConvertTemplate_table.xml") {
-    const rows = [2000001, 2000002, 2000003, 2000004].map((itemId, index) => `<entry nId="${8100 + index}" nType="4" nNewItemId="${itemId}" nNewItemCount="1" nItemId1="0" iCount1="0" nItemId2="0" iCount2="0" nItemId3="0" iCount3="0" nItemId4="0" iCount4="0" nItemId5="0" iCount5="0" nCoinType="0" iPrice="0" nConvertMax="0" nHeft="${4 - index}" szBegin="" szEnd=""/>`);
+    const rows = [2000001, 2000002, 2000003, 2000004].map((itemId, index) => `<entry nId="${8100 + index}" nType="4" nNewItemId="${itemId}" nNewItemCount="1" nItemId1="0" iCount1="0" nItemId2="0" iCount2="0" nItemId3="0" iCount3="0" nItemId4="0" iCount4="0" nItemId5="0" iCount5="0" nCoinType="0" iPrice="0" nConvertMax="10" nHeft="${4 - index}" szBegin="" szEnd=""/>`);
     return xml(res, `<?xml version="1.0" encoding="utf-8"?><table>${rows.join("")}</table>`);
   }
   if (req.method === "GET" && url.pathname === "/awardquery.php") return xml(res, `<?xml version="1.0" encoding="utf-8"?><table><row op_act_id="900001" op_act_name="Mã quà tân thủ" op_act_desc="Mã dùng thử: BANGBANG hoặc DEMO2026. Mỗi tài khoản nhận một lần." op_act_type="2" op_act_time_end="0" op_act_plat=""/></table>`);
@@ -642,12 +678,14 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { ok: true, authToken, account: { username: profile.username, name: profile.character.name } });
     } catch (_error) { return json(res, 400, { ok: false, code: "INVALID", error: "Yêu cầu đăng nhập không hợp lệ." }); }
   }
-  const relative = decodeURIComponent(url.pathname).replace(/^\/+/, "");
+  let relative;
+  try { relative = decodeURIComponent(url.pathname).replace(/^\/+/, ""); }
+  catch (_error) { return json(res, 400, { ok: false, error: "Invalid asset path." }); }
   const target = path.resolve(PUBLIC_ROOT, relative || "index.html");
   if (!target.startsWith(PUBLIC_ROOT + path.sep)) return json(res, 403, { ok: false });
   fs.stat(target, (error, stat) => {
     if (error || !stat.isFile()) { res.writeHead(404); return res.end("Not found"); }
-    res.writeHead(200, { "Content-Type": mimeType(target), "Content-Length": stat.size, "Cache-Control": "public, max-age=3600", "Access-Control-Allow-Origin": "*" });
+    res.writeHead(200, { "Content-Type": mimeType(target), "Content-Length": stat.size, "Cache-Control": "public, max-age=3600" });
     fs.createReadStream(target).pipe(res);
   });
 });
@@ -671,7 +709,19 @@ function defaultClass(name) { return Object.fromEntries(schema[name].fields.map(
 
 function websocket(req, socket, head) {
   const key = req.headers["sec-websocket-key"];
-  if (!key || !["/ws/login", "/ws/gate", "/ws/comm"].includes(new URL(req.url, "http://localhost").pathname)) { socket.destroy(); return; }
+  const route = new URL(req.url, "http://localhost").pathname;
+  const validKey = typeof key === "string" && Buffer.from(key, "base64").length === 16;
+  const validUpgrade = String(req.headers.upgrade || "").toLowerCase() === "websocket"
+    && String(req.headers["sec-websocket-version"] || "") === "13"
+    && String(req.headers.connection || "").toLowerCase().split(/\s*,\s*/).includes("upgrade");
+  if (!validKey || !validUpgrade || !["/ws/login", "/ws/gate", "/ws/comm"].includes(route)) {
+    socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    return;
+  }
+  if (!isAllowedLocalOrigin(req.headers.origin)) {
+    socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    return;
+  }
   const accept = crypto.createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
   socket.write(["HTTP/1.1 101 Switching Protocols", "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Accept: ${accept}`, "", ""].join("\r\n"));
   const role = new URL(req.url, "http://localhost").pathname.split("/").pop();
@@ -861,20 +911,28 @@ function websocket(req, socket, head) {
     switch (packet.className) {
       case "AuthMessage.RequestProtocolVersion": sendVersion(); break;
       case "AuthMessage.RequestAuthLogin": {
-        profileKey = tokens.get(String(packet.fields.m_passwd || "")) || "";
+        const token = String(packet.fields.m_passwd || "");
+        const credential = tokens.get(token);
+        tokens.delete(token);
+        profileKey = credential?.expiresAt > Date.now() ? credential.profileKey : "";
         const profile = profiles.get(profileKey);
         if (!profile || profile.username.toLowerCase() !== String(packet.fields.m_name || "").toLowerCase()) {
           send("AuthMessage.LoginFail", { m_reason: 1, m_uOpenTime: 0, m_errMsg: "Phiên demo không hợp lệ. Hãy đăng nhập lại." }); break;
         }
-        username = profile.username; account = profile.accountId; sessionKey = crypto.randomBytes(4).readUInt32LE(0) || 1;
-        sessions.set(sessionKey, { username, profileKey, account });
-        send("AuthMessage.LoginOk", { m_sessionkey: sessionKey, m_expire_time: Math.floor(Date.now() / 1000) + 3600, m_has_char: 1, m_nAcctId: account });
+        username = profile.username; account = profile.accountId;
+        do { sessionKey = crypto.randomBytes(4).readUInt32LE(0) || 1; } while (sessions.has(sessionKey));
+        const expiresAt = Date.now() + 3600 * 1000;
+        sessions.set(sessionKey, { username, profileKey, account, expiresAt });
+        send("AuthMessage.LoginOk", { m_sessionkey: sessionKey, m_expire_time: Math.floor(expiresAt / 1000), m_has_char: 1, m_nAcctId: account });
         send("AuthMessage.RegionServerList", { m_regions: [{ region_id: 299001, region_name: "BangBang (local demo)", gate_realm: "127.0.0.1", gate_port: PORT, comm_realm: "127.0.0.1", comm_port: PORT, cur_load: 0, is_pvp: 0, open_time: 0 }] });
         break;
       }
       case "AuthMessage.RequestServerLogin": {
         const saved = sessions.get(Number(packet.fields.m_session));
-        if (!saved || saved.account !== Number(packet.fields.m_nAcctId)) { send("AuthMessage.CloseSessionConfirm", { m_reason: 1 }); break; }
+        if (!saved || saved.expiresAt <= Date.now() || saved.account !== Number(packet.fields.m_nAcctId)) {
+          if (saved?.expiresAt <= Date.now()) sessions.delete(Number(packet.fields.m_session));
+          send("AuthMessage.CloseSessionConfirm", { m_reason: 1 }); break;
+        }
         username = saved.username; profileKey = saved.profileKey; account = saved.account; sessionKey = Number(packet.fields.m_session);
         const profile = profiles.get(profileKey);
         if (!profile) { send("AuthMessage.CloseSessionConfirm", { m_reason: 1 }); break; }
@@ -1184,7 +1242,7 @@ function websocket(req, socket, head) {
         const profile = profiles.get(profileKey);
         if (!profile) break;
         ensureGameData(profile);
-        const mark = Number(packet.fields.m_nDays || 0);
+        const mark = Number(packet.fields.m_nStage || 0);
         if ([5, 12, 21].includes(mark) && profile.game.events.signIn.count >= mark && profile.game.events.signIn.stage < mark) {
           profile.game.events.signIn.stage = mark;
           profile.game.currency.silver += mark * 2000;
