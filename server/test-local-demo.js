@@ -526,9 +526,45 @@ test("local demo HTTP, account, protocol, battle, and persistence smoke test", a
 
     gate.sendProtocol("ChapterMessage.RequestSoloPveInfoMessage", {});
     assert.ok(decodeProtocolFields(await gate.waitForClass("ChapterMessage.NotifyCityInfoInit")).m_infoVec.length > 0);
+    gate.sendProtocol("ChapterMessage.RequestSweepSoloMap", { m_nCityId: 201, m_nCount: 6 });
+    const sweep = await gate.waitForId(1305);
+    assert.equal(sweep.payload.readUInt16LE(8), 6);
+    assert.equal(sweep.payload.length, 8 + 2 + 6 * 26);
+    const sweepQuests = decodeProtocolFields(await gate.waitForClass("QuestMessage.NotifyQuestList"));
+    const completedProgress = sweepQuests.m_questVec.find(row => row.m_nId === 1013);
+    assert.equal(completedProgress.m_nCheckCount, 6);
+    assert.equal(completedProgress.m_nState, 3);
+    gate.sendProtocol("QuestMessage.RequestCompleteQuest", { m_nQuestId: 1013 });
+    assert.equal(decodeProtocolFields(await gate.waitForClass("QuestMessage.NotifyCompleteQuest")).m_questId, 1013);
+    assert.equal(decodeProtocolFields(await gate.waitForClass("QuestMessage.NotifyQuestInfo")).m_questInfo.m_nState, 4);
+    gate.sendProtocol("CharMessage.RequestPveRecord", { m_nMapId: 201 });
+    const pveRecord = await gate.waitForId(1516);
+    assert.equal(pveRecord.payload.readUInt32LE(8), 201);
+    assert.ok(pveRecord.payload.readUInt32LE(12) > 0);
+
     gate.sendProtocol("ActivityMessage.OpenBossActUI", {});
     const boss = decodeProtocolFields(await gate.waitForClass("ActivityMessage.ActivityNotifyBossData"));
     assert.ok(boss.m_iBossHp > 0 && boss.m_iBossMaxHp >= boss.m_iBossHp);
+
+    gate.sendProtocol("ActivityMessage.ActivityEnterBoss", {});
+    const bossEntry = decodeProtocolFields(await gate.waitForClass("ActivityMessage.ActivityNotifyBossData"));
+    const bossPicking = decodeProtocolFields(await gate.waitForClass("RoomMessage.NotifyPairSceneStart"));
+    const bossPickBody = Buffer.alloc(13);
+    bossPickBody.writeUInt32LE(bossPicking.m_nSceneId, 0); bossPickBody.writeUInt32LE(initialTanks[0].m_tpltId, 4);
+    bossPickBody.writeUInt32LE(initialTanks[0].m_contType, 8); bossPickBody[12] = 4;
+    sendRawProtocol(gate, 215, bossPickBody);
+    await gate.waitForClass("SceneMessage.NotifyTankSelected");
+    await gate.waitForClass("TankMessage.NotifyTankList");
+    const bossLock = Buffer.alloc(4); bossLock.writeUInt32LE(bossPicking.m_nSceneId, 0); sendRawProtocol(gate, 614, bossLock);
+    await gate.waitForClass("SceneMessage.NotifyTankLocked");
+    const bossStart = decodeProtocolFields(await gate.waitForClass("RoomMessage.NotifyStartGame"));
+    assert.equal(bossStart.m_nMapId, 40002);
+    await gate.waitForClass("TankMessage.NotifySelfData");
+    for (let i = 0; i < 12; i++) gate.sendProtocol("TankMessage.RequestUseSkill", {});
+    for (let i = 0; i < 12; i++) await gate.waitForClass("SceneMessage.SyncSceneData");
+    const bossAfter = decodeProtocolFields(await gate.waitForClass("ActivityMessage.ActivityNotifyBossData"));
+    assert.ok(bossAfter.m_iBossHp < bossEntry.m_iBossHp);
+    await gate.waitForClass("SceneMessage.NotifyExitBattle");
 
     gate.sendProtocol("TankMessage.RequestUseTankHalo", { m_sTankUUID: initialTanks[0].m_tankUuid, m_nHaloId: 7003002 });
     const halo = decodeProtocolFields(await gate.waitForClass("TankMessage.NotifyUseTankHaloResult"));
@@ -558,6 +594,30 @@ test("local demo HTTP, account, protocol, battle, and persistence smoke test", a
     assert.equal(fire.m_fireVec.length, 1);
     for (let i = 0; i < 11; i++) gate.sendProtocol("TankMessage.RequestUseSkill", {});
     await gate.waitForClass("SceneMessage.NotifyBattleEnd", 7000);
+
+    for (const mode of [2, 4, 100]) {
+      gate.sendProtocol("RoomMessage.RequestJoinRoom", { m_nRoomId: 0, m_bType: mode, m_bMode: 0, m_mapId: 0 });
+      const modePick = decodeProtocolFields(await gate.waitForClass("RoomMessage.NotifyPairSceneStart"));
+      assert.equal(modePick.m_type, mode);
+      gate.sendProtocol("RoomMessage.RequestStopMatch", {});
+      await gate.waitForClass("RoomMessage.NotifyStopMatch");
+    }
+    gate.sendProtocol("RoomMessage.RequestStartMatch", { m_bType: 9 });
+    const ladderPick = decodeProtocolFields(await gate.waitForClass("RoomMessage.NotifyPairSceneStart"));
+    assert.equal(ladderPick.m_type, 9);
+    gate.sendProtocol("RoomMessage.RequestStopMatch", {});
+    await gate.waitForClass("RoomMessage.NotifyStopMatch");
+
+    gate.sendProtocol("RoomMessage.RequestCreateRoom", { m_bType: 4, m_mapId: 201 });
+    const room = decodeProtocolFields(await gate.waitForClass("RoomMessage.EnterRoomOk"));
+    assert.ok(room.m_nRoomId > 0);
+    gate.sendProtocol("RoomMessage.RequestRoomOp", { m_roomOp: 2 });
+    assert.equal(decodeProtocolFields(await gate.waitForClass("RoomMessage.NotifyRoomOp")).m_roomOp, 2);
+    gate.sendProtocol("RoomMessage.RequestRoomOp", { m_roomOp: 24 });
+    const roomBattlePick = decodeProtocolFields(await gate.waitForClass("RoomMessage.NotifyPairSceneStart"));
+    assert.equal(roomBattlePick.m_nMapId, 201);
+    gate.sendProtocol("RoomMessage.RequestStopMatch", {});
+    await gate.waitForClass("RoomMessage.NotifyStopMatch");
 
     profileFile = JSON.parse(fs.readFileSync(profilePath, "utf8"));
     savedProfile = profileFile.profiles.demo1;
