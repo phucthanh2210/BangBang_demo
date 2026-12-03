@@ -30,6 +30,7 @@ function loadGdDictionary(file, constantName) {
 const schema = loadGdDictionary(path.join(PROJECT_ROOT, "net/protocol/protocol_schema.gd"), "CLASSES");
 const garageData = JSON.parse(fs.readFileSync(path.join(PUBLIC_ROOT, "godot/a/l/garage.json"), "utf8"));
 const helperData = JSON.parse(fs.readFileSync(path.join(PUBLIC_ROOT, "godot/a/l/helper.json"), "utf8"));
+const bagData = JSON.parse(fs.readFileSync(path.join(PUBLIC_ROOT, "godot/a/l/bag.json"), "utf8"));
 const questData = JSON.parse(fs.readFileSync(path.join(PUBLIC_ROOT, "godot/a/l/quest.json"), "utf8"));
 const pveAtlas = fs.readFileSync(path.join(PROJECT_ROOT, "ui/pve_hall_atlas.gd"), "utf8");
 const pveCitiesMatch = pveAtlas.match(/^const CITIES\s*=\s*(\{.*\})\s*$/m);
@@ -42,7 +43,10 @@ const DEMO_HELPER_ID = Object.entries(helperData.tpl || {})
 if (!DEMO_HELPER_ID) throw new Error("No helper templates found in helper.json");
 const DEMO_HELPER_LEVEL = Number(DEMO_HELPER_ID[1][2]);
 const DEMO_TANK_IDS = Object.keys(garageData.tanks || {}).map(Number).filter(Number.isFinite).sort((a, b) => a - b);
-const idsSource = fs.readFileSync(path.join(PROJECT_ROOT, "net/protocol/message_ids.gd"), "utf8");
+// game_client.gd uses battle_protocol/message_ids.gd while protocol_codec.gd
+// decodes classes from net/protocol/protocol_schema.gd. Keep the server's ID
+// table aligned with the client entry point; the battle table includes extra IDs.
+const idsSource = fs.readFileSync(path.join(PROJECT_ROOT, "net/battle_protocol/message_ids.gd"), "utf8");
 const byId = new Map();
 for (const match of idsSource.matchAll(/^\s*(\d+):\s*"([^"]+)"/gm)) byId.set(Number(match[1]), match[2]);
 const byClass = new Map([...byId].map(([id, name]) => [name, id]));
@@ -391,6 +395,46 @@ function mimeType(file) {
   return ({ ".webp": "image/webp", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".json": "application/json", ".mp3": "audio/mpeg", ".ogg": "audio/ogg", ".wav": "audio/wav", ".bin": "application/octet-stream", ".k3": "application/octet-stream", ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8" })[path.extname(file).toLowerCase()] || "application/octet-stream";
 }
 
+function xmlEscape(value) {
+  return String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\"/g, "&quot;").replace(/'/g, "&apos;");
+}
+function xml(res, value) {
+  const body = Buffer.from(value, "utf8");
+  res.writeHead(200, { "Content-Type": "application/xml; charset=utf-8", "Content-Length": body.length, "Cache-Control": "no-store", "Access-Control-Allow-Origin": "*" });
+  res.end(body);
+}
+function activityXml() {
+  const now = new Date();
+  const date = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  const rows = [
+    { nId: 8001, nType: 3, szName: "Kẻ hủy diệt", szDesc: "Boss demo: xem thông tin và tham gia thử nghiệm.", szTimeDesc: "Mở cả ngày", szStartTime: `${date} 00:00:00`, nLevel: 1, szDropItems: "2000001", isHide: 0 },
+    { nId: 8002, nType: 28, szName: "Thử thách phụ bản", szDesc: "Nhiệm vụ phụ bản luyện tập.", szTimeDesc: "Mở cả ngày", szStartTime: `${date} 00:00:00`, nLevel: 1, szDropItems: "2000001", isHide: 0 },
+    { nId: 8003, nType: 32, szName: "Sự kiện đăng nhập", szDesc: "Nhận bạc demo khi đăng nhập mỗi ngày.", szTimeDesc: "Mở cả ngày", szStartTime: `${date} 00:00:00`, nLevel: 1, szDropItems: "2000001", isHide: 0 },
+  ];
+  return `<?xml version="1.0" encoding="utf-8"?><table>${rows.map(row => `<entry ${Object.entries(row).map(([key, value]) => `${key}="${xmlEscape(value)}"`).join(" ")}/>`).join("")}</table>`;
+}
+function shopProducts(category) {
+  const rows = [];
+  if (category === 2) {
+    for (const id of Object.keys(garageData.tanks || {}).slice(0, 24)) rows.push({ type: 2, templateId: Number(id) });
+  } else {
+    for (const [id, item] of Object.entries(bagData.items || {})) {
+      if (rows.length >= 36) break;
+      if (Number(item?.[5]) === 4 || Number(item?.[4]) === 46) continue;
+      const type = category === 5 ? 5 : category === 7 ? 6 : category === 3 || category === 9 ? 3 : 4;
+      rows.push({ type, templateId: Number(id) });
+    }
+  }
+  return rows.length ? rows : [{ type: 4, templateId: 2000001 }];
+}
+function shopCatalogXml(category) {
+  const rows = shopProducts(category).map((product, index) => {
+    const id = 700000 + category * 1000 + index + 1;
+    return `<row goods_id="${id}" goods_type="${product.type}" template_oid="${product.templateId}" limit_level="1" vip_level="0" count_1="1" count_2="1" count_3="1" coin_type="3" coin_type2="0" price1="500" price2="500" price3="500" price2_1="0" price2_2="0" price2_3="0" agio_price1="0" agio_price2="0" agio_price3="0" agio_price2_1="0" agio_price2_2="0" agio_price2_3="0" is_agio="0" is_hot="0" is_new="1" is_limit_count="0" is_limit_time="0" char_limit_count="0" can_use_gift="0"/>`;
+  });
+  return `<?xml version="1.0" encoding="utf-8"?><table>${rows.join("")}</table>`;
+}
+
 const CAPTCHA_GLYPHS = {
   "1": ["00100", "01100", "00100", "00100", "00100", "00100", "01110"],
   "2": ["01110", "10001", "00001", "00010", "00100", "01000", "11111"],
@@ -447,6 +491,27 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || `${HOST}:${PORT}`}`);
   if (req.method === "OPTIONS") { res.writeHead(204, { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "Content-Type, X-Client-Instance", "Access-Control-Allow-Methods": "GET, POST, OPTIONS" }); return res.end(); }
   if (url.pathname === "/health") return json(res, 200, { ok: true, mode: "local-demo" });
+  if (req.method === "GET" && url.pathname === "/goodsshopquery.php") return xml(res, shopCatalogXml(Math.max(1, Math.min(9, Number(url.searchParams.get("gt") || 1)))));
+  if (req.method === "GET" && url.pathname === "/xml/ActivityTemplate_table.xml") return xml(res, activityXml());
+  if (req.method === "GET" && url.pathname === "/xml/ItemConvertTemplate_table.xml") {
+    const rows = [2000001, 2000002, 2000003, 2000004].map((itemId, index) => `<entry nId="${8100 + index}" nType="4" nNewItemId="${itemId}" nNewItemCount="1" nItemId1="0" iCount1="0" nItemId2="0" iCount2="0" nItemId3="0" iCount3="0" nItemId4="0" iCount4="0" nItemId5="0" iCount5="0" nCoinType="0" iPrice="0" nConvertMax="0" nHeft="${4 - index}" szBegin="" szEnd=""/>`);
+    return xml(res, `<?xml version="1.0" encoding="utf-8"?><table>${rows.join("")}</table>`);
+  }
+  if (req.method === "GET" && url.pathname === "/awardquery.php") return xml(res, `<?xml version="1.0" encoding="utf-8"?><table><row op_act_id="900001" op_act_name="Mã quà tân thủ" op_act_desc="Mã dùng thử: BANGBANG hoặc DEMO2026. Mỗi tài khoản nhận một lần." op_act_type="2" op_act_time_end="0" op_act_plat=""/></table>`);
+  if (req.method === "GET" && url.pathname === "/getuseraward.php") {
+    const account = Number(url.searchParams.get("account_id") || 0);
+    const profile = [...profiles.values()].find(item => Number(item.accountId) === account);
+    const claimed = profile?.game?.redeemedCodes?.length ? "900001" : "";
+    return json(res, 200, { ok: "", ok_code: claimed, complete: "", hide: "" });
+  }
+  if (req.method === "GET" && url.pathname === "/cMysticBallRank.php") return json(res, 200, { datas: [] });
+  if (req.method === "GET" && url.pathname === "/cLeagueList.php") {
+    const now = Math.floor(Date.now() / 1000);
+    return json(res, 200, [{ nSessionId: 88001, nEnrollcoin: 0, nLevelmin: 1, nGlorymin: 0, nMembermin: 1, nCreatemin: 0, nPlacemin: 0, nEnrollstart: now - 3600, nEnrollclose: now + 86400, nLaunch: now + 90000, nCanenroll: 1, nNumber: 0, szMatchName: "Giải đấu luyện tập", nState: 1 }]);
+  }
+  if (req.method === "GET" && url.pathname === "/cLeagueInfo.php") return json(res, 200, { nCurRound: 0, nMatchVsNum: 1, szRule: "Giải đấu luyện tập trên máy chủ demo.", allPhases: [{ nPhaseId: 1, szPhaseName: "Vòng luyện tập", nZonesInitial: 1, allRounds: [{ nRoundId: 1, szRoundName: "Vòng duy nhất", nHeldTime: 0 }] }], allPrizes: [] });
+  if (req.method === "GET" && url.pathname === "/cLeagueCheckEnroll.php") return json(res, 200, { type: Number(url.searchParams.get("type") || 0), tag: 0 });
+  if (req.method === "GET" && url.pathname === "/cLeagueAwardForPlayer.php") return json(res, 200, []);
   if (req.method === "GET" && url.pathname === "/api/register/status") return json(res, 200, { ok: true, state: "open", quiz: false, regcode: false });
   if (req.method === "GET" && url.pathname === "/api/register/captcha") return json(res, 200, { ok: true, id: captchaId(), png: CAPTCHA_PNG, email: false, quiz: false, regcode: false });
   if (req.method === "POST" && url.pathname === "/api/register") {
@@ -567,7 +632,7 @@ function websocket(req, socket, head) {
             m_iHonor: profile.game.currency.honor, m_icrystal: profile.game.currency.crystal, m_iPresentPoint: profile.game.currency.presentPoint,
           }, m_queryUrl: "", m_technoVec: [] });
           sendQuestList(send, profile);
-          send("ActivityMessage.NotifyActInfoList", { m_actList: [{ m_nActId: 8, m_nStartTime: profile.game.events.boss.startedAt, m_nDurationTime: 86400, m_state: 1 }] });
+          send("ActivityMessage.NotifyActInfoList", { m_actList: [8, 8001, 8002, 8003].map(id => ({ m_nActId: id, m_nStartTime: profile.game.events.boss.startedAt, m_nDurationTime: 86400, m_state: 1 })) });
           sendSignIn(socket, profile);
           send("ItemMessage.NotifyItemList", { m_contType: 0, m_itemVec: [], m_notifyType: 1 });
           send("ItemMessage.NotifyItemList", { m_contType: 2, m_itemVec: profile.game.inventory.map(itemPacket), m_notifyType: 1 });
@@ -672,6 +737,78 @@ function websocket(req, socket, head) {
       case "ActivityMessage.ActivityEnterBoss": {
         const profile = profiles.get(profileKey);
         if (profile) { ensureGameData(profile); send("ActivityMessage.ActivityNotifyBossData", { m_nActId: 8, m_iBossHp: profile.game.events.boss.hp, m_iBossMaxHp: profile.game.events.boss.maxHp, m_iHarm: profile.game.events.boss.harm, m_nRank: profile.game.events.boss.rank, m_nEnterCD: 0, m_rankVec: [] }); }
+        break;
+      }
+      case "AwardMessage.RequestDrawAward": {
+        const profile = profiles.get(profileKey);
+        if (!profile) break;
+        ensureGameData(profile);
+        const awardId = Number(packet.fields.m_awardId || 0);
+        const code = String(packet.fields.m_validate || "").trim().toUpperCase();
+        profile.game.redeemedCodes ||= [];
+        const valid = awardId === 900001 && ["BANGBANG", "DEMO2026"].includes(code) && profile.game.redeemedCodes.length === 0;
+        if (valid) {
+          profile.game.redeemedCodes.push(code);
+          profile.game.currency.silver += 10000;
+          profile.game.inventory.push({ uuid: `redeem-${Date.now()}`, templateId: 2000001, count: 1, container: 2, slot: profile.game.inventory.length });
+          saveProfile(profileKey, profile);
+        }
+        send("AwardMessage.DrawAwardResult", { m_awardId: awardId, m_isOk: valid ? 0 : 1, m_sysTip: valid ? 0 : 1 });
+        if (valid) {
+          sendCurrency(send, profile);
+          send("ItemMessage.NotifyItemList", { m_contType: 2, m_itemVec: profile.game.inventory.map(itemPacket), m_notifyType: 1 });
+        }
+        break;
+      }
+      case "ItemMessage.RequestConvertItem": {
+        const profile = profiles.get(profileKey);
+        if (!profile) break;
+        ensureGameData(profile);
+        const allowed = new Set([2000001, 2000002, 2000003, 2000004]);
+        let granted = false;
+        for (const conversion of packet.fields.m_convertVec || []) {
+          const conversionId = Number(conversion.m_nConvertId || 0);
+          const templateId = 2000001 + (conversionId - 8100);
+          const count = Math.max(1, Math.min(10, Number(conversion.m_nConvertCnt || 1)));
+          if (conversionId < 8100 || conversionId > 8103 || !allowed.has(templateId)) continue;
+          for (let i = 0; i < count; i++) profile.game.inventory.push({ uuid: `convert-${Date.now()}-${i}`, templateId, count: 1, container: 2, slot: profile.game.inventory.length });
+          granted = true;
+        }
+        if (granted) {
+          saveProfile(profileKey, profile);
+          send("ItemMessage.NotifyItemList", { m_contType: 2, m_itemVec: profile.game.inventory.map(itemPacket), m_notifyType: 1 });
+        }
+        break;
+      }
+      case "TradeMessage.BuyGoodsMessage": {
+        const profile = profiles.get(profileKey);
+        if (!profile) break;
+        ensureGameData(profile);
+        const info = packet.fields.m_info || {};
+        const goodsId = Number(info.m_goodsId || 0);
+        const category = Math.floor(goodsId / 1000) - 700;
+        const index = goodsId % 1000 - 1;
+        const product = shopProducts(category)[index];
+        const quantity = Math.max(1, Math.min(20, Number(info.m_count || 1)));
+        const price = 500 * quantity;
+        const alreadyOwnsTank = product?.type === 2 && (profile.tanks || []).some(tank => Number(tank.templateId) === product.templateId && Number(tank.container) === 0);
+        const success = Boolean(product && Number(info.m_coinType) === 3 && !alreadyOwnsTank && profile.game.currency.silver >= price);
+        if (success) {
+          profile.game.currency.silver -= price;
+          if (product.type === 2) {
+            profile.tanks ||= [];
+            profile.tanks.push({ uuid: `shop-tank-${Date.now()}`, templateId: product.templateId, level: 1, exp: 0, container: 0, slot: profile.tanks.length, extFlag: 0 });
+          } else {
+            profile.game.inventory.push({ uuid: `shop-item-${Date.now()}`, templateId: product.templateId, count: quantity, container: 2, slot: profile.game.inventory.length });
+          }
+          saveProfile(profileKey, profile);
+          sendRawPacket(socket, 1041, Buffer.concat([encodeScalar("i32", Number(packet.fields.m_type || 0)), encodeScalar("u32", goodsId)]));
+          sendCurrency(send, profile);
+          if (product.type === 2) send("TankMessage.NotifyTankList", { m_tankVec: (profile.tanks || []).map(tankPacket), m_notifyType: 1, m_contType: 0 });
+          else send("ItemMessage.NotifyItemList", { m_contType: 2, m_itemVec: profile.game.inventory.map(itemPacket), m_notifyType: 1 });
+        } else {
+          sendRawPacket(socket, 1042, Buffer.alloc(0));
+        }
         break;
       }
       case "CharMessage.RequestSignIn": {

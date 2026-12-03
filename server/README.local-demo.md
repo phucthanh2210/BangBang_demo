@@ -17,6 +17,10 @@ Demo account and character state is saved in `server/data/profiles.json`. The fi
 
 ## Scope
 
-This mock is for local UI and protocol-flow inspection. Quest catalog entries load from the client data, online time advances the daily online quest, and the PVE city catalog is unlocked; the PVE sweep request simulates a clear and saves its demo reward. Sign-in and milestone rewards and the world-boss display are also simulated. These are local approximations, not original server rules. Actual multiplayer rooms, real-time combat, matchmaking, boss combat, many event-specific claim flows, and original reward balance are not implemented. Its CAPTCHA is fixed to `1234` and is only a convenience for this local demo; registration is not secure enough for public hosting. Do not bind it to a public interface, expose port 8080 to the internet, or reuse a real password.
+This mock is for local UI and protocol-flow inspection. Quest catalog entries load from client data, online time advances the daily online quest, and the PVE city catalog is unlocked; sweep requests simulate a clear and persist demo rewards. Sign-in, milestone rewards, boss status, shop catalogs/purchases, item conversions, activity listings, league listing, and two one-time redeem codes (`BANGBANG`, `DEMO2026`) have local demo behavior. Shop costs 500 silver per item. These are local approximations, not the original server's rules or economy.
+
+The client bundle includes tank art under `server/public/godot/a/l/t/`; the server serves it at `/godot/a/l/t/`. If a tank still has a blank portrait, check the Godot Output for its exact failed URL and confirm the server process serving port 8080 is this updated checkout.
+
+Actual multiplayer rooms, real-time combat, matchmaking, boss combat, team creation and tournament enrollment, many event-specific claim flows, and original reward balance remain unimplemented. The PVE button may show the catalog, but it does not provide a playable battle simulation yet. The CAPTCHA is fixed to `1234` and is only a convenience for local inspection; registration is not secure enough for public hosting. Do not bind it to a public interface, expose port 8080 to the internet, or reuse a real password.
 
 The protocol schema is loaded from the neighboring decompiled client at startup, so run the server from this checkout with `client_godot` present.
