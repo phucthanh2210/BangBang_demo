@@ -512,6 +512,7 @@ function captchaId() {
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || `${HOST}:${PORT}`}`);
   if (req.method === "OPTIONS") { res.writeHead(204, { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "Content-Type, X-Client-Instance", "Access-Control-Allow-Methods": "GET, POST, OPTIONS" }); return res.end(); }
+  if (req.method === "GET" && url.pathname === "/") return json(res, 200, { ok: true, mode: "local-demo", message: "BangBang local demo server is running", health: "/health" });
   if (url.pathname === "/health") return json(res, 200, { ok: true, mode: "local-demo" });
   if (req.method === "GET" && url.pathname === "/goodsshopquery.php") return xml(res, shopCatalogXml(Math.max(1, Math.min(9, Number(url.searchParams.get("gt") || 1)))));
   if (req.method === "GET" && url.pathname === "/xml/ActivityTemplate_table.xml") return xml(res, activityXml());
