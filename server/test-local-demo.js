@@ -13,6 +13,7 @@ const { test } = require("node:test");
 const PROJECT = path.resolve(__dirname, "..");
 const SERVER = path.join(__dirname, "server.js");
 const serverSource = fs.readFileSync(SERVER, "utf8");
+const battleStateSource = fs.readFileSync(path.join(PROJECT, "client_godot/battle/battle_state.gd"), "utf8");
 const ASSET_ROOT = path.join(__dirname, "public/godot/a");
 const assetIndex = JSON.parse(fs.readFileSync(path.join(ASSET_ROOT, "index.json"), "utf8"));
 const SCHEMA_FILE = path.join(PROJECT, "client_godot/net/battle_protocol/protocol_schema.gd");
@@ -367,6 +368,25 @@ function waitForProtocolFields(probe, name, predicate, label = name) {
 
 test("all server protocol IDs and literal field names match the generated schema", () => {
   assertProtocolFieldNames();
+});
+
+test("battle sight assigns turf before filtering demo1's class-4 tank ID", () => {
+  const demo1Id = crypto.createHash("sha256").update("demo1").digest().readUInt32LE(0);
+  assert.equal(demo1Id, 324135521);
+  assert.equal(demo1Id >>> 26, 4);
+
+  const sightStart = battleStateSource.indexOf("func _sight() -> void :");
+  const fallbackStart = battleStateSource.indexOf("func _sight_pe0() -> void :", sightStart);
+  const nextFunction = battleStateSource.indexOf("\nfunc now_ms()", fallbackStart);
+  assert.ok(sightStart >= 0 && fallbackStart > sightStart && nextFunction > fallbackStart, "sight functions should remain present");
+
+  const sight = battleStateSource.slice(sightStart, fallbackStart);
+  const fallback = battleStateSource.slice(fallbackStart, nextFunction);
+  assert.ok(sight.indexOf('obj["turf"] =') >= 0 && sight.indexOf('obj["turf"] =') < sight.indexOf("if id >> 26 == 4:"),
+    "primary sight must initialize turf before skipping class-4 IDs");
+  assert.ok(fallback.indexOf('obj["turf"] =') >= 0 && fallback.indexOf('obj["turf"] =') < fallback.indexOf("if int(obj.id) >> 26 == 4:"),
+    "fallback sight must initialize turf before skipping class-4 IDs");
+  assert.doesNotMatch(sight + fallback, /obj\.turf|probe\.turf/, "visibility checks must tolerate missing terrain metadata");
 });
 
 test("indexed maps, tank faces, component sheets, and effect index exist", () => {

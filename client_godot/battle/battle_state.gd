@@ -3308,10 +3308,10 @@ func _sight() -> void :
 			var id: int = int(obj.id)
 			if tanks.has(id) or id >> 26 == 5:
 				prey.append(obj)
-			if id >> 26 == 4:
-				continue
 			var at: Vector2 = obj.pos
 			obj["turf"] = 0 if bushless or at.x < 0 or at.y < 0 else int(bush.get(int(at.y / 24) * columns + int(at.x / 24), 0))
+			if id >> 26 == 4:
+				continue
 			if not obj.dead and (id == self_id or (camp != 0 and int(obj.camp) == camp)):
 				probes.append(obj)
 	var reach: float = map.los_range() * map.los_range()
@@ -3323,18 +3323,18 @@ func _sight() -> void :
 		var seen: bool = camp == 0 or mine or clock - float(obj.get("hurt", -1000.0)) < SIGHT_HURT
 		if not seen:
 			for probe: Dictionary in probes:
-				if probe.pos.distance_squared_to(obj.pos) <= reach and (int(obj.turf) == 0 or int(obj.turf) == int(probe.turf)):
+				if probe.pos.distance_squared_to(obj.pos) <= reach and (int(obj.get("turf", 0)) == 0 or int(obj.get("turf", 0)) == int(probe.get("turf", 0))):
 					seen = true
 					break
 		var buffs: Variant = obj.get("buffs")
 		if (buffs == null and not obj.has("buffs")) or (buffs is Dictionary and (buffs as Dictionary).is_empty()):
 			obj["hidden"] = not seen
-			obj["faded"] = int(obj.turf) != 0
+			obj["faded"] = int(obj.get("turf", 0)) != 0
 			continue
 		var stealth: bool = has_buff(obj, BUFF_STEALTH)
 		var exposed: bool = camp == 0 or mine or (is_tank and has_buff(obj, BUFF_RADAR))
 		obj["hidden"] = has_buff(obj, BUFF_DISAPPEAR) or not seen or (stealth and not exposed)
-		obj["faded"] = int(obj.turf) != 0 or stealth
+		obj["faded"] = int(obj.get("turf", 0)) != 0 or stealth
 
 
 func _sight_pe0() -> void :
@@ -3344,9 +3344,9 @@ func _sight_pe0() -> void :
 	var probes: Array[Dictionary] = []
 	for group: Dictionary in [tanks, npcs]:
 		for obj: Dictionary in group.values():
+			obj["turf"] = map.bush_id(obj.pos)
 			if int(obj.id) >> 26 == 4:
 				continue
-			obj["turf"] = map.bush_id(obj.pos)
 			if not obj.dead and (int(obj.id) == self_id or (camp != 0 and int(obj.camp) == camp)):
 				probes.append(obj)
 	var reach: float = map.los_range() * map.los_range()
@@ -3360,13 +3360,13 @@ func _sight_pe0() -> void :
 			var seen: bool = camp == 0 or mine or clock - float(obj.get("hurt", -1000.0)) < SIGHT_HURT
 			if not seen:
 				for probe: Dictionary in probes:
-					if probe.pos.distance_squared_to(obj.pos) <= reach and (int(obj.turf) == 0 or int(obj.turf) == int(probe.turf)):
+					if probe.pos.distance_squared_to(obj.pos) <= reach and (int(obj.get("turf", 0)) == 0 or int(obj.get("turf", 0)) == int(probe.get("turf", 0))):
 						seen = true
 						break
 			var stealth: bool = has_buff(obj, BUFF_STEALTH)
 			var exposed: bool = camp == 0 or mine or (is_tank and has_buff(obj, BUFF_RADAR))
 			obj["hidden"] = has_buff(obj, BUFF_DISAPPEAR) or not seen or (stealth and not exposed)
-			obj["faded"] = int(obj.turf) != 0 or stealth
+			obj["faded"] = int(obj.get("turf", 0)) != 0 or stealth
 
 func now_ms() -> float:
 	return float(Time.get_ticks_msec()) + clock_offset if not is_nan(clock_offset) else server_ms
