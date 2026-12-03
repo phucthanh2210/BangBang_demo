@@ -1088,7 +1088,7 @@ server.on("upgrade", websocket);
 server.listen(PORT, HOST, () => {
   console.log(`BangBang local demo listening on http://${HOST}:${PORT}`);
   console.log("Local registration is enabled. Passwords are stored only as salted scrypt hashes; demo CAPTCHA answer: 1234.");
-  console.log("Demo accounts/progress persist in server/data/profiles.json. Combat is not implemented.");
+  console.log(`Demo accounts/progress persist in ${PROFILE_FILE}. PvE and boss battles use scripted demo outcomes; real-time combat/AI is not implemented.`);
 });
 
 server.on("error", error => { console.error(`Server failed: ${error.message}`); process.exitCode = 1; });
