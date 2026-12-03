@@ -28,6 +28,14 @@ function loadGdDictionary(file, constantName) {
 }
 
 const schema = loadGdDictionary(path.join(PROJECT_ROOT, "net/protocol/protocol_schema.gd"), "CLASSES");
+const garageData = JSON.parse(fs.readFileSync(path.join(PUBLIC_ROOT, "godot/a/l/garage.json"), "utf8"));
+const helperData = JSON.parse(fs.readFileSync(path.join(PUBLIC_ROOT, "godot/a/l/helper.json"), "utf8"));
+const DEMO_HELPER_ID = Object.entries(helperData.tpl || {})
+  .filter(([, row]) => Array.isArray(row) && Number.isInteger(Number(row[2])))
+  .sort((a, b) => Number(b[1][2]) - Number(a[1][2]))[0];
+if (!DEMO_HELPER_ID) throw new Error("No helper templates found in helper.json");
+const DEMO_HELPER_LEVEL = Number(DEMO_HELPER_ID[1][2]);
+const DEMO_TANK_IDS = Object.keys(garageData.tanks || {}).map(Number).filter(Number.isFinite).sort((a, b) => a - b);
 const idsSource = fs.readFileSync(path.join(PROJECT_ROOT, "net/protocol/message_ids.gd"), "utf8");
 const byId = new Map();
 for (const match of idsSource.matchAll(/^\s*(\d+):\s*"([^"]+)"/gm)) byId.set(Number(match[1]), match[2]);
@@ -209,6 +217,42 @@ function saveProfile(key, profile) {
   profile.updatedAt = new Date().toISOString();
   profiles.set(key, profile);
   saveProfiles();
+}
+
+function ensureDemoLoadout(profile) {
+  if (profile.username.toLowerCase() !== "demo1") return false;
+  let changed = false;
+  if (!Array.isArray(profile.tanks) || profile.tanks.length !== DEMO_TANK_IDS.length || profile.tanks.some(tank => Number(tank.level) !== 6) || Number(profile.tanks[0]?.extFlag || 0) !== 2) {
+    profile.tanks = DEMO_TANK_IDS.map((templateId, index) => ({
+      uuid: `demo1-tank-${templateId}`, templateId, level: 6, exp: 0, container: 0, slot: index,
+      extFlag: index === 0 ? 2 : 0,
+    }));
+    changed = true;
+  }
+  if (!Array.isArray(profile.items) || !profile.items.some(item => Number(item.templateId) === Number(DEMO_HELPER_ID[0]) && Number(item.level) === DEMO_HELPER_LEVEL)) {
+    profile.items = (Array.isArray(profile.items) ? profile.items.filter(item => Number(item.container) !== 5) : []).concat([{
+      uuid: "demo1-max-helper", templateId: Number(DEMO_HELPER_ID[0]), level: DEMO_HELPER_LEVEL,
+      upLevel: 0, exp: 0, rank: 0,
+      upCost: 0, rankCost: 0, container: 5, slot: 0,
+    }]);
+    changed = true;
+  }
+  return changed;
+}
+
+function tankPacket(tank) {
+  return {
+    m_tankUuid: tank.uuid, m_tpltId: tank.templateId, m_level: tank.level, m_nExp: tank.exp,
+    m_contType: tank.container, m_extFlag: Number(tank.extFlag || 0), m_externalId: 0,
+  };
+}
+
+function itemPacket(item) {
+  return {
+    m_itemUuid: item.uuid, m_templateId: item.templateId, m_count: 1, m_level: item.level,
+    m_upLevel: item.upLevel, m_exp: item.exp, m_rank: item.rank, m_upCost: item.upCost,
+    m_rankCost: item.rankCost, m_slotNo: item.slot,
+  };
 }
 
 function tokenFor(profileKey) {
@@ -394,11 +438,29 @@ function websocket(req, socket, head) {
       case "WorldMessage.WorldEnterMessage": {
         const profile = profiles.get(profileKey);
         if (profile) {
+          const loadoutChanged = ensureDemoLoadout(profile);
           profile.progress.worldEntries = Number(profile.progress?.worldEntries || 0) + 1;
           profile.progress.lastWorldAt = new Date().toISOString();
           saveProfile(profileKey, profile);
+          if (loadoutChanged || profile.tanks?.length) {
+            send("TankMessage.NotifyTankList", { m_tankVec: (profile.tanks || []).map(tankPacket), m_notifyType: 1, m_contType: 0 });
+          }
         }
         send("WorldMessage.WorldEnterConfirm", { m_account_oid: account, m_game_token: sessionKey });
+        break;
+      }
+      case "ItemMessage.RequestContainerItemMessage": {
+        const profile = profiles.get(profileKey);
+        const container = Number(packet.fields.m_contType || 0);
+        if (profile && container === 5) {
+          const changed = ensureDemoLoadout(profile);
+          if (changed) saveProfile(profileKey, profile);
+          send("ItemMessage.NotifyItemList", {
+            m_contType: 5,
+            m_itemVec: (profile.items || []).filter(item => Number(item.container) === 5).map(itemPacket),
+            m_notifyType: 1,
+          });
+        }
         break;
       }
       case "SystemMessage.RequestPing":
